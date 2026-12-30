@@ -1,0 +1,7 @@
+travail/
+.venv/
+diagnostic.txt
+diagnostic.html
+tableau.html
+*.fm
+stock/

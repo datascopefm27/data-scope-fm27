@@ -1,0 +1,1091 @@
+"""Construit le tableau de bord d'une sauvegarde Football Manager.
+
+Ne modifie jamais une sauvegarde : celle qui est analysee est copiee, et c'est la copie qui est lue.
+Aucune donnee n'est envoyee ailleurs. Aucun nom de club n'est ecrit dans ce script : tout est detecte.
+
+Usage :  python construire.py [--save CHEMIN.fm] [--fmsave CHEMIN] [--travail DOSSIER] [--sortie FICHIER.html]
+"""
+import bisect, collections as C, csv, datetime as dt, glob, json, os, re, shutil, statistics as st, subprocess, sys
+
+csv.field_size_limit(10**9)
+ICI = os.path.dirname(os.path.abspath(__file__))
+if hasattr(sys.stdout, 'reconfigure'): sys.stdout.reconfigure(encoding='utf-8')
+f = lambda v: float(v or 0)
+RR = 1.1641                      # la sauvegarde compte en livres : conversion en euros
+RACINES = [os.path.expanduser(p) for p in (r'~\Documents\Sports Interactive', r'~\OneDrive\Documents\Sports Interactive',
+           '~/Library/Application Support/Sports Interactive', '~/Documents/Sports Interactive')]
+
+
+def arg(nom, defaut=None):
+    return sys.argv[sys.argv.index(nom) + 1] if nom in sys.argv else defaut
+
+
+def trouver_fmsave():
+    for c in (arg('--fmsave'), os.path.join(ICI, '.venv', 'Scripts', 'fmsave.exe'), os.path.join(ICI, '.venv', 'bin', 'fmsave'), shutil.which('fmsave')):
+        if c and os.path.exists(c): return c
+    sys.exit("fmsave introuvable. Lance d'abord l'installation, ou indique --fmsave CHEMIN.")
+
+
+def trouver_save():
+    s = arg('--save')
+    if s: return s
+    x = [p for r in RACINES for p in glob.glob(os.path.join(r, 'Football Manager 2*', 'games', '*.fm'))]
+    if not x: sys.exit('Aucune sauvegarde trouvee. Indique son emplacement : --save CHEMIN.fm')
+    return max(x, key=os.path.getmtime)
+
+
+# Deux facons de lire la sauvegarde : le programme fmsave (sur un ordinateur), ou la bibliotheque fmsave chargee ici meme
+# (c'est le mode du site : tout se passe dans le navigateur, la sauvegarde n'est ni copiee ni envoyee).
+INTEGRE = '--integre' in sys.argv or sys.platform == 'emscripten'
+SRC = trouver_save(); print('Sauvegarde lue :', os.path.basename(SRC))
+TRAVAIL = arg('--travail', os.path.join(ICI, 'travail')); os.makedirs(TRAVAIL, exist_ok=True)
+if INTEGRE:
+    import io, warnings
+    import fmsave, fmsave.cli as _fc
+    warnings.simplefilter('ignore')
+    FM = None; COPIE = SRC          # lecture seule : aucune copie necessaire
+    _SAVE = fmsave.open(SRC); _ANALYSE = _fc._build_parser()
+
+    def lire(table, *scope, colonnes=None, fmt='json'):
+        print('  lecture :', table, ' '.join(scope))
+        try:
+            a_ = _ANALYSE.parse_args(['export', SRC, table, *scope, '--format', fmt] + (['--columns', colonnes] if colonnes else []))
+            t_ = _fc._EXPORT_TABLES[a_.table]; cols = _fc._selected_column_names(a_.columns, t_.record_type); _fc._check_scope_arguments(a_)
+            b_ = io.StringIO(); _fc._write_records(t_.rows(_SAVE, _fc._resolve_scope(_SAVE, a_)), t_.record_type, a_.format, cols, b_); b_.seek(0)
+        except SystemExit: raise
+        except Exception as e: sys.exit('Lecture impossible : %s (%s)' % (table, e))
+        return json.load(b_) if fmt == 'json' else list(csv.DictReader(b_))
+
+    if not _SAVE.info.game_date: sys.exit('La date du jeu est illisible dans cette sauvegarde.')
+    JOUR = _SAVE.info.game_date.isoformat()[:10]
+else:
+    FM = trouver_fmsave()
+    COPIE = os.path.join(TRAVAIL, 'copie.fm')
+    if not os.path.exists(COPIE) or os.path.getmtime(SRC) > os.path.getmtime(COPIE) or os.path.getsize(SRC) != os.path.getsize(COPIE):
+        print('Copie de la sauvegarde...'); shutil.copy2(SRC, COPIE)
+
+    def lire(table, *scope, colonnes=None, fmt='json'):
+        import zlib
+        sortie = os.path.join(TRAVAIL, 'c-' + table + '-'.join(scope).replace('--', '-') + ('-%x' % zlib.crc32(colonnes.encode()) if colonnes else '') + '.' + fmt)
+        if not (os.path.exists(sortie) and os.path.getmtime(sortie) >= os.path.getmtime(COPIE)):
+            print('  lecture :', table, ' '.join(scope))
+            r = subprocess.run([FM, 'export', COPIE, table, *scope, '--format', fmt, '-o', sortie] + (['--columns', colonnes] if colonnes else []),
+                               capture_output=True, text=True, encoding='utf-8', errors='replace')
+            if r.returncode: sys.exit('Lecture impossible : ' + table + '\n' + r.stderr[-500:])
+        if fmt == 'json': return json.load(open(sortie, encoding='utf-8-sig'))
+        return list(csv.DictReader(open(sortie, encoding='utf-8-sig')))
+
+    info = subprocess.run([FM, 'info', COPIE], capture_output=True, text=True, encoding='utf-8', errors='replace').stdout
+    JOUR = re.search(r'In-game date\s+(\d{4}-\d\d-\d\d)', info).group(1)
+jour = dt.date.fromisoformat
+
+# ====================================================================== 1. le club, son championnat, ses competitions
+moi = lire('clubs', '--managed-club')[0]; UID = str(moi['uid'])
+EQUIPE = next(t['team_id'] for t in (moi['teams'] if isinstance(moi['teams'], list) else json.loads(moi['teams'])) if t['slot'] == 0)
+# ---- noms de clubs courts : quand la base n'a pas de nom court, on retire les mots de statut (Football Club, Spor Kulübü, Association Sportive...)
+_NC_EX = {'Futbol Club Barcelona': 'Barcelone', 'RasenBallsport Leipzig': 'RB Leipzig', 'Real Club Deportivo Espanyol de Barcelona': 'Espanyol', 'Association Sportive de Saint-Étienne Loire': 'Saint-Étienne', 'Juventus FC': 'Juventus',
+    'Club Brugge Koninklijke Voetbalvereniging': 'Club Bruges', 'Cercle Brugge Koninklijke Sportvereniging': 'Cercle Bruges', 'Hammarby Idrottsförening Fotbollsförening': 'Hammarby', 'Göteborgs Atlet- & Idrottssällskap': 'GAIS',
+    'Allmänna Idrottsklubben': 'AIK', 'Nijmegen Eendracht Combinatie': 'NEC Nimègue', 'Venlose Voetbal Vereniging Venlo': 'VVV-Venlo', 'Bollklubben Häcken Göteborg': 'BK Häcken', 'Sportvereinigung Ried von 1912': 'SV Ried',
+    'Wolfsberger Athletik Club': 'Wolfsberger AC', 'Clube Athletico Paranaense': 'Athletico-PR', 'Club de Fútbol América': 'América', 'Sociedad Anónima Deportiva América': 'América de Cali', 'Łódzki Klub Sportowy PSS': 'ŁKS Łódź',
+    'Botafogo de Futebol e Regatas': 'Botafogo', 'Racing Club de Strasbourg Alsace': 'Strasbourg', 'Montpellier Hérault Sport Club': 'Montpellier', "Dijon Football Côte d'Or": 'Dijon', 'Union sportive Avranches Mont-Saint-Michel': 'Avranches',
+    "Union sportive Boulogne Côte d'Opale": 'Boulogne', 'Association Sportive Nancy-Lorraine': 'Nancy', 'Western Sydney Wanderers FC': 'WS Wanderers', 'Grêmio Esportivo Brasil': 'Brasil de Pelotas', 'Associação Portuguesa de Desportos': 'Portuguesa',
+    'Landskrona Boll och Idrottsällskap': 'Landskrona BoIS', 'FC Zenit Saint Petersburg': 'Zenit', 'Heart of Midlothian FC': 'Hearts', 'Fotbollsföreningen Jaro Jalkapalloseura': 'FF Jaro', 'Gymnastik- och Idrottsföreningen Sundsvall': 'GIF Sundsvall',
+    'Koninklijke Beerschot Voetbalclub Antwerpen': 'Beerschot', 'Königliche Allgemeine Sportvereinigung Eupen': 'Eupen', 'Sportklub Union Ertl Glas Amstetten': 'Amstetten', 'Miejski Klub Piłkarski Pogoń Siedlce': 'Pogoń Siedlce',
+    'Fußballclub Admira Wacker': 'Admira Wacker', 'U.S. Città di Palermo': 'Palerme', 'Ascoli Calcio 1898 F.C.': 'Ascoli', 'FC Sellier & Bellot Vlašim': 'Vlašim', 'Koninklijke Patro Eisden Maasmechelen': 'Patro Eisden',
+    'Club Plaza Colonia de Deportes': 'Plaza Colonia', 'Deportiva y Cultural de Pereira': 'Deportivo Pereira', 'Deportivo Independiente Medellín': 'Indep. Medellín', 'Royal Olympic Club Charleroi': 'Olympic Charleroi',
+    'Mjällby Allmänna Idrottsförening': 'Mjällby', 'Slezský fotbalový club Opava': 'Opava', 'Galatasaray SK': 'Galatasaray', 'Racing Club de Lens': 'Lens', 'Olympique de Marseille': 'Marseille'}
+_NC_REMP = [('Idrottsföreningen Kamraterna', 'IFK'), ('Górniczy Klub Sportowy', 'GKS'), ('Miejski Klub Sportowy', 'MKS'), (r'Clube? Atlético', 'Atlético')]
+_NC_OTE = ['Association Sportive', 'Union Sportive', 'Associazione Sportiva', 'Unione Sportiva', 'Società Sportiva', 'Real Club Deportivo', 'Club Deportivo', 'Sociedad Deportiva', 'Unión Deportiva', 'Club de Fútbol', 'Fútbol Club', 'Futbol Club',
+    'Football Club', 'Foot Ball Club', 'Soccer Club', 'Sport Club', 'Sport Klub', 'Spor Kulübü', 'Futbol Kulübü', 'Esporte Clube', 'Clube Desportivo', 'Grupo Desportivo', 'Koninklijke', 'Königliche', 'Voetbalvereniging', 'Voetbalclub',
+    'Voetbal Club', 'Voetbal Klub', 'Sportvereniging', 'Sportkring', 'Fusieclub', 'Idrottsföreningen', 'Idrottsförening', 'Fotbollsföreningen', 'Fotbollsförening', 'Fotbollförening', 'Fotbollsklubb', 'Nogometni Klub', 'Nogometno Društvo',
+    'Fotbalový klub', 'Corporación', 'Asociación', 'Calcio', r'S\.A\.D\.', r'F\.C\.', 'FC', 'AFC', 'CF', r'(?:18|19|20)\d\d']
+_NC_RX = re.compile(r'(?<![\w.])(?:' + '|'.join(sorted(_NC_OTE, key=len, reverse=True)) + r')(?![\w])', re.I)
+_NC_MEMO = {}
+def nomcourt(n):
+    if not n or n in _NC_MEMO: return _NC_MEMO.get(n, n)
+    r = _NC_EX.get(n)
+    if r is None:
+        r = n
+        if len(n) > 14:
+            for a_, b_ in _NC_REMP: r = re.sub(a_, b_, r)
+            r = _NC_RX.sub(' ', r); r = re.sub(r'\s+', ' ', r).strip(' -')
+            r = re.sub(r'^(?:de|del|di|do|da|of|e|y|von)\s+|\s+(?:de|del|di|do|da|of|e|y|von)$', '', r, flags=re.I).strip()
+            if len(r) < 3: r = n
+    _NC_MEMO[n] = r; return r
+_CH_NOM = ('short_name', 'club_short_name', 'home_club_short_name', 'away_club_short_name')
+def _court(L):
+    if isinstance(L, list):
+        for r in L:
+            if isinstance(r, dict):
+                for k in _CH_NOM:
+                    if r.get(k): r[k] = nomcourt(r[k])
+    return L
+_lire0 = lire
+def lire(*a, **k): return _court(_lire0(*a, **k))
+
+clubs = {c['uid']: c for c in lire('clubs', '--all', colonnes='uid,name,short_name,reputation,nation_id,gender,unique_id', fmt='csv')}
+GENRE = clubs[UID]['gender']; NOM = clubs[UID]['short_name'] or moi['name']
+tables = lire('league-tables', '--all'); ligues = {}
+for t in tables:
+    rows = t['rows'] if isinstance(t['rows'], list) else json.loads(t['rows'])
+    u = [str(r['club_uid']) for r in rows if r.get('club_uid') and r.get('team_slot') == 0 and r.get('played')]
+    if len(u) >= 8 and len(u) > len(ligues.get(t['competition_id'], [])): ligues[t['competition_id']] = u
+
+
+def national(cid):
+    n = C.Counter(clubs[u]['nation_id'] for u in ligues[cid] if u in clubs); return bool(n) and n.most_common(1)[0][1] >= .9 * len(ligues[cid])
+
+
+ligues = {c: u for c, u in ligues.items() if national(c) and clubs[u[0]]['gender'] == GENRE}
+club_ligue = {}
+for cid, u in sorted(ligues.items(), key=lambda x: len(x[1])):
+    for x in u: club_ligue[x] = cid
+LIGUE = club_ligue.get(UID)
+if LIGUE is None: sys.exit("Ton club n'apparait dans aucun classement national de la sauvegarde : le tableau de bord ne peut pas etre construit.")
+force = lambda cid: st.mean(f(clubs[u]['reputation']) for u in ligues[cid] if u in clubs)
+COUPES = {x['competition_id'] for x in lire('stages', '--all') if x.get('round') in ('quarter_final', 'semi_final', 'final')}
+DBID = {c['id']: c['database_id'] for c in lire('competitions', '--all')}
+NATDB = {r['nation_id']: r['database_id'] for r in lire('nations', '--all', fmt='csv')}
+officielle = lambda cid: cid == LIGUE or cid in COUPES
+
+fx0 = lire('fixtures', '--managed-club'); tm0 = lire('team-match-stats', '--managed-club'); pm0 = lire('player-match-stats', '--managed-club')
+miens = lambda r: EQUIPE in (r['home_team_id'], r['away_team_id'])
+joues = sorted((r for r in fx0 if miens(r) and r['played'] and r['date'] <= JOUR and officielle(r['competition_id'])), key=lambda r: r['date'])
+chp = [r['date'] for r in joues if r['competition_id'] == LIGUE] or [r['date'] for r in joues] or [JOUR]
+DEBUT = chp[-1]
+for a, b in zip(reversed(chp[:-1]), reversed(chp[1:])):          # treve de plus de 45 jours = changement de saison
+    if (jour(b) - jour(a)).days > 45: break
+    DEBUT = a
+DEBUT = str(jour(DEBUT) - dt.timedelta(days=30)); FIN = str(jour(DEBUT) + dt.timedelta(days=365))
+ok = lambda r: DEBUT <= r['date'] < FIN
+MESCOMPS = sorted({r['competition_id'] for r in fx0 if miens(r) and ok(r) and officielle(r['competition_id'])}, key=lambda c: c != LIGUE)
+
+# ---- stock permanent : rien n'en est jamais retire (le jeu efface le detail des joueurs des matchs anciens)
+STOCK = os.path.join(ICI, 'stock', UID); os.makedirs(STOCK, exist_ok=True)
+
+
+def verser(nom, lignes, cle, mieux):
+    p = os.path.join(STOCK, nom + '.json'); S0 = json.load(open(p, encoding='utf-8')) if os.path.exists(p) else {}
+    for r in lignes:
+        k = '|'.join(str(r.get(c)) for c in cle)
+        if k not in S0 or mieux(r, S0[k]): S0[k] = r
+    json.dump(S0, open(p + '.tmp', 'w', encoding='utf-8'), ensure_ascii=False); os.replace(p + '.tmp', p)
+    return _court(list(S0.values()))
+
+
+m_fx = lambda n, o: n['played'] or not o['played']
+m_tm = lambda n, o: bool(n.get('detailed_report')) or not o.get('detailed_report')
+m_pm = lambda n, o: n['minutes'] is not None or o['minutes'] is None
+fx = verser('matchs-club', fx0, ('date', 'home_team_id', 'away_team_id'), m_fx)
+tm = verser('equipes-club', tm0, ('date', 'home_team_id', 'team_id'), m_tm)
+pm = verser('joueurs-club', pm0, ('player_uid', 'date', 'opponent_team_id'), m_pm)
+def anciennes():
+    """Le jeu efface le detail des joueurs des matchs anciens : on va le chercher dans les sauvegardes plus anciennes de la meme carriere."""
+    global fx, tm, pm
+    nbj = C.Counter((q['date'], q['opponent_team_id']) for q in pm if q['minutes'])
+    manque = [q for q in fx if miens(q) and q['played'] and ok(q) and q['date'] <= JOUR and officielle(q['competition_id'])
+              and nbj[q['date'], q['away_team_id'] if q['home_team_id'] == EQUIPE else q['home_team_id']] < 11]
+    if not manque or '--sans-anciennes' in sys.argv or INTEGRE: return
+    reg_p = os.path.join(STOCK, 'anciennes.json'); reg = json.load(open(reg_p, encoding='utf-8')) if os.path.exists(reg_p) else {}
+    cand = []
+    for x in glob.glob(os.path.join(os.path.dirname(os.path.abspath(SRC)), '*.fm')):
+        cle = '%s|%d|%d' % (os.path.basename(x), os.path.getsize(x), int(os.path.getmtime(x)))
+        if os.path.abspath(x) == os.path.abspath(SRC) or cle in reg: continue
+        try: d = (re.search(r'In-game date\s+(\d{4}-\d\d-\d\d)', subprocess.run([FM, 'info', x], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=180).stdout) or [None, None])[1]
+        except Exception: d = None
+        if d and DEBUT <= d < JOUR: cand.append((d, x, cle))
+        else: reg[cle] = d or '?'
+    print(f'{len(manque)} match(s) sans le detail des joueurs. Sauvegardes plus anciennes de la saison a examiner : {len(cand)}')
+    vieille = os.path.join(TRAVAIL, 'ancienne.fm')
+    def lit(table):
+        o = os.path.join(TRAVAIL, 'a-' + table + '.json')
+        q = subprocess.run([FM, 'export', vieille, table, '--managed-club', '--format', 'json', '-o', o], capture_output=True, text=True, encoding='utf-8', errors='replace')
+        return json.load(open(o, encoding='utf-8-sig')) if q.returncode == 0 else []
+    for d, x, cle in sorted(cand)[:6]:
+        print('  ancienne sauvegarde du', d, ':', os.path.basename(x)); shutil.copy2(x, vieille)
+        c = lit('clubs')
+        if c and str(c[0]['uid']) == UID:
+            fx = verser('matchs-club', lit('fixtures'), ('date', 'home_team_id', 'away_team_id'), lambda n, o: False)        # le calendrier le plus recent fait foi
+            tm = verser('equipes-club', lit('team-match-stats'), ('date', 'home_team_id', 'team_id'), m_tm)
+            pm = verser('joueurs-club', lit('player-match-stats'), ('player_uid', 'date', 'opponent_team_id'), lambda n, o: o['minutes'] is None and n['minutes'] is not None)
+        else: print('    autre carriere : ignoree')
+        reg[cle] = d; json.dump(reg, open(reg_p, 'w', encoding='utf-8'))
+    if os.path.exists(vieille): os.remove(vieille)
+    json.dump(reg, open(reg_p, 'w', encoding='utf-8'))
+
+
+anciennes()
+CFX, CTM = {}, {}
+for cid in MESCOMPS:
+    CFX[cid] = verser('matchs-%d' % cid, lire('fixtures', '--competition', str(cid)), ('date', 'home_team_id', 'away_team_id'), m_fx)
+    CTM[cid] = verser('equipes-%d' % cid, lire('team-match-stats', '--competition', str(cid)), ('date', 'home_team_id', 'team_id'), m_tm)
+
+
+def continentale(cid):          # une coupe continentale oppose des clubs de plusieurs pays
+    n = C.Counter(clubs[str(r[k])]['nation_id'] for r in CFX[cid] if ok(r) for k in ('home_club_uid', 'away_club_uid') if r.get(k) and str(r[k]) in clubs)
+    return bool(n) and n.most_common(1)[0][1] < .8 * sum(n.values())          # une coupe nationale peut inviter quelques clubs voisins
+
+
+GROUPE = {c: 'L' if c == LIGUE else 'E' if continentale(c) else 'C' for c in MESCOMPS}
+LIB = {'L': ('Championnat', 'CHP'), 'C': ('Coupes nationales', 'COUPE'), 'E': ('Coupe continentale', 'CONT')}
+GR = [g for g in 'LCE' if g in GROUPE.values()]
+print(f'Club : {NOM} | date du jeu : {JOUR} | saison depuis le {DEBUT} | competitions : {GROUPE}')
+
+# ====================================================================== 2. joueurs et stats de la saison
+PC = 'uid,name,age,height_cm,nation_id,club_uid,club_short_name,natural_positions,accomplished_positions,transfer_value,transfer_value_state,contract_wage,contract_end,on_loan,loan_parent_club_name,contract_clauses,left_foot,right_foot,birth_date,contract_squad_status,contract_start,club_join_date'
+P = {r['uid']: r for r in lire('players', '--all', colonnes=PC, fmt='csv')}
+K = ('starts minutes goals expected_goals expected_assists shots_on_target passes_attempted passes_completed progressive_passes key_passes clear_cut_chances_created crosses_attempted crosses_completed dribbles '
+     'high_intensity_sprints aerial_challenges_attempted headers_won tackles_attempted tackles_completed interceptions blocks shots_blocked clearances possession_won fouls_against clean_sheets goals_allowed '
+     'expected_goals_prevented shots_on_target_faced assists shots non_penalty_expected_goals open_play_key_passes possession_lost pressures_completed distance_km').split()
+SC = 'player_uid,player_name,kind,club_uid,team_slot,substitute_appearances,rated_appearances,average_rating,fouls_made,mistakes_leading_to_goal,' + ','.join(K)
+SS = C.defaultdict(lambda: C.defaultdict(list))
+for r in lire('player-season-stats', '--all', colonnes=SC, fmt='csv'):
+    if r['team_slot'] == '0' and r['kind'] in ('overall', 'league', 'cup', 'continental') and f(r['minutes']) > 0: SS[r['player_uid']][r['kind']].append(r)
+det = lambda r: f(r['high_intensity_sprints']) > 0 or f(r['possession_won']) > 0
+# la saison precedente, quand la sauvegarde en garde le detail (ce n'est pas le cas d'une premiere saison : les stats d'avant le jeu sont sommaires)
+AN = (jour(DEBUT) + dt.timedelta(days=30)).year; HS = C.defaultdict(list)
+for r in lire('player-season-history', '--all', colonnes='player_uid,kind,season_year,club_uid,team_slot,' + ','.join(K), fmt='csv'):
+    if r['season_year'] == str(AN - 1) and r['team_slot'] == '0' and r['kind'] in ('league', 'cup', 'continental') and f(r['minutes']) > 0 and det(r): HS[r['player_uid']].append(r)
+DEUX = sum(1 for u in HS if sum(f(x['minutes']) for x in HS[u]) >= 900) >= 500          # assez de joueurs avec une vraie saison precedente
+niveau = lambda cu: force(club_ligue[cu]) if cu in club_ligue else f(clubs.get(cu, {}).get('reputation'))
+Dt = C.defaultdict(lambda: [0, 0])
+for u, kinds in SS.items():
+    for r in kinds.get('league', []):
+        if f(r['minutes']) >= 270 and r['club_uid'] in club_ligue: d = Dt[club_ligue[r['club_uid']]]; d[0] += 1; d[1] += det(r)
+VIVIER = {c for c, (n, k) in Dt.items() if n >= 40 and k / n >= .9}          # championnats jouables : stats completes
+if LIGUE not in VIVIER: print('Attention : les stats de ton championnat sont incompletes dans cette sauvegarde.'); VIVIER.add(LIGUE)
+MAFORCE = force(LIGUE)
+
+
+def grp(p):
+    if 'GK' in p: return 'GK'
+    if 'STC' in p: return 'ST'
+    if 'DC' in p and not {'DM', 'MC'} & set(p): return 'DC'
+    if {'WBL', 'WBR', 'DL', 'DR'} & set(p) and 'DC' not in p: return 'WB'
+    if {'AML', 'AMR', 'ML', 'MR'} & set(p) and not {'DM', 'MC'} & set(p): return 'W'
+    if 'AMC' in p and not {'DM', 'MC'} & set(p): return 'AM'
+    if {'DM', 'MC'} & set(p): return 'M'
+    return 'DC'
+
+
+G = {u: grp((q['natural_positions'] or q['accomplished_positions']).split(';')) for u, q in P.items() if u in SS}
+GPOS = {'goalkeeper': 'GK', 'defender_centre': 'DC', 'defender_left': 'WB', 'defender_right': 'WB', 'wing_back_left': 'WB', 'wing_back_right': 'WB', 'defensive_midfielder': 'M', 'midfielder_centre': 'M',
+        'attacking_midfielder_centre': 'AM', 'attacking_midfielder_left': 'W', 'attacking_midfielder_right': 'W', 'midfielder_left': 'W', 'midfielder_right': 'W', 'striker_centre': 'ST'}
+# mes joueurs sont classes au poste ou je les ai reellement fait jouer cette saison, pas a leur poste naturel
+# seulement les matchs de mon equipe : une date ou au moins neuf joueurs ont un poste (pas les matchs de selection d'un joueur isole)
+_nj = C.Counter(q['date'] for q in pm if q.get('position') in GPOS and q.get('minutes') and DEBUT <= q['date'] <= JOUR); _mesj = {d for d, n in _nj.items() if n >= 9}
+POSJ = C.defaultdict(C.Counter)
+for q in pm:
+    if q.get('position') in GPOS and q.get('minutes') and q['date'] in _mesj: POSJ[str(q['player_uid'])][q['position']] += q['minutes']
+# les six derniers matchs : pour que le onze suive vite un changement de formation
+_dj = sorted(_mesj)[-6:]
+POSR = C.defaultdict(C.Counter)
+for q in pm:
+    if q.get('position') in GPOS and q.get('minutes') and q['date'] in _dj: POSR[str(q['player_uid'])][q['position']] += q['minutes']
+for u, c in POSJ.items():
+    if u in G and P[u]['club_uid'] == UID:
+        parg = C.Counter()
+        for p_, m_ in c.items(): parg[GPOS[p_]] += m_
+        G[u] = parg.most_common(1)[0][0]
+CP = C.defaultdict(lambda: [0, 0])
+for u, kinds in SS.items():
+    for r in kinds.get('overall', []):
+        if det(r): CP[r['club_uid']][0] += f(r['passes_attempted']); CP[r['club_uid']][1] += f(r['minutes']) / 11
+pp_ = {u: a / b * 90 for u, (a, b) in CP.items() if b > 200 and u in club_ligue}; gl = C.defaultdict(list)
+for u, v in pp_.items(): gl[club_ligue[u]].append(v)
+POSS = {u: 100 * v / (v + st.mean(gl[club_ligue[u]])) for u, v in pp_.items()}          # possession estimee par les passes, dans son championnat
+CP1 = C.defaultdict(lambda: [0, 0])
+for u, rows in HS.items():
+    for r in rows:
+        if r['kind'] == 'league': CP1[r['club_uid']][0] += f(r['passes_attempted']); CP1[r['club_uid']][1] += f(r['minutes']) / 11
+pp1 = {u: a / b * 90 for u, (a, b) in CP1.items() if b > 900 and u in club_ligue}; gl1 = C.defaultdict(list)
+for u, v in pp1.items(): gl1[club_ligue[u]].append(v)
+POSS1 = {u: 100 * v / (v + st.mean(gl1[club_ligue[u]])) for u, v in pp1.items()}
+
+
+def comb(u):
+    s = C.Counter()
+    for r in SS[u].get('overall', []):
+        a = 50 / (100 - POSS.get(r['club_uid'], 50))
+        for x in K: s[x] += f(r[x])
+        for x in ('interceptions', 'tackles_attempted'): s['p_' + x] += f(r[x]) * a
+        s['subs'] += f(r['substitute_appearances']); s['note'] += f(r['average_rating']) * f(r['rated_appearances']); s['notes'] += f(r['rated_appearances'])
+        if f(r['shots_on_target_faced']) > 0:
+            for x in ('minutes', 'goals_allowed', 'expected_goals_prevented', 'shots_on_target_faced', 'clean_sheets', 'starts'): s['g_' + x] += f(r[x])
+    return s
+
+
+TOT = {u: comb(u) for u in G}
+
+
+def avant(u):          # la saison precedente du joueur
+    s = C.Counter(); l = 0
+    for r in HS.get(u, []) if DEUX else []:
+        a = 50 / (100 - POSS1.get(r['club_uid'], 50))
+        for x in K: s[x] += f(r[x])
+        for x in ('interceptions', 'tackles_attempted'): s['p_' + x] += f(r[x]) * a
+        l += niveau(r['club_uid']) * f(r['minutes'])
+        if f(r['shots_on_target_faced']) > 0:
+            for x in ('minutes', 'goals_allowed', 'expected_goals_prevented', 'shots_on_target_faced', 'clean_sheets', 'starts'): s['g_' + x] += f(r[x])
+    s['lev'] = l / s['minutes'] if s['minutes'] else 0; return s
+
+
+S1 = {u: avant(u) for u in G}
+for u in G: TOT[u]['lev'] = (sum(niveau(r['club_uid']) * f(r['minutes']) for r in SS[u].get('overall', [])) / TOT[u]['minutes']) if TOT[u]['minutes'] else 0
+TOT2 = {}
+for u in G:          # les deux saisons ensemble : c'est la base des centiles
+    s = C.Counter()
+    for q in (S1[u], TOT[u]):
+        for k, v in q.items():
+            if k != 'lev': s[k] += v
+    s['lev'] = (S1[u]['lev'] * S1[u]['minutes'] + TOT[u]['lev'] * TOT[u]['minutes']) / s['minutes'] if s['minutes'] else 0; TOT2[u] = s
+viv = lambda u: club_ligue.get(P[u]['club_uid']) in VIVIER
+mins = sorted(TOT2[u]['minutes'] for u in TOT2 if P[u]['club_uid'] in ligues[LIGUE])      # sur MON championnat : les calendriers different d'un pays a l'autre
+MX = mins[int(.9 * len(mins))] if mins else 900                        # un titulaire regulier a joue a peu pres ca
+REFMIN = max(270, round((.3 if DEUX else .5) * MX / 10) * 10); POOLMIN = max(180, round((.22 if DEUX else .3) * MX / 10) * 10)
+r90 = lambda k: lambda s: s[k] / s['minutes'] * 90
+
+
+def rt(x, y, m): return lambda s: 100 * s[x] / s[y] if s[y] >= m else None
+
+
+act = lambda s: (s['tackles_completed'] + s['interceptions'] + s['blocks']) / s['minutes'] * 90
+bu = ('Buts', r90('goals'), 2, ''); bx = ('Buts moins xG', lambda s: (s['goals'] - s['expected_goals']) / s['minutes'] * 90, 2, ''); xa = ('Passes D attendues', r90('expected_assists'), 2, '')
+pt = ('Passes tentées', r90('passes_attempted'), 0, ''); pp = ('Précision passes', rt('passes_completed', 'passes_attempted', 50), 0, ' %'); pg = ('Passes progressives', r90('progressive_passes'), 1, '')
+kp = ('Passes clés', r90('key_passes'), 1, ''); dr = ('Dribbles réussis', r90('dribbles'), 1, ''); sp = ('Courses intenses', r90('high_intensity_sprints'), 1, ''); ad = ('Actions déf. réussies', act, 1, '')
+hw = ('Duels aériens gagnés', r90('headers_won'), 1, ''); ip = ('Interceptions PAdj', r90('p_interceptions'), 1, ''); tp = ('Tacles tentés PAdj', r90('p_tackles_attempted'), 1, '')
+tq = ('Tacles gagnés', rt('tackles_completed', 'tackles_attempted', 12), 0, ' %'); fs = ('Fautes subies', r90('fouls_against'), 1, ''); cr = ('Centres réussis', r90('crosses_completed'), 1, '')
+GMIN = lambda: .6 * REFMIN
+M = {'GK': [('Buts évités', lambda s: s['g_expected_goals_prevented'] / s['g_minutes'] * 90 if s['g_minutes'] >= GMIN() else None, 2, ''),
+            ('Arrêts', lambda s: 100 * (1 - s['g_goals_allowed'] / s['g_shots_on_target_faced']) if s['g_shots_on_target_faced'] >= 10 else None, 0, ' %'),
+            ('Buts évités par xG subis', lambda s: 100 * s['g_expected_goals_prevented'] / (s['g_goals_allowed'] + s['g_expected_goals_prevented']) if s['g_shots_on_target_faced'] >= 10 and s['g_goals_allowed'] + s['g_expected_goals_prevented'] > 0 else None, 0, ' %'),
+            ('Invincibilités', lambda s: 100 * s['g_clean_sheets'] / s['g_starts'] if s['g_starts'] >= 3 else None, 0, ' %'), pt, pp],
+     'DC': [ad, tp, tq, ('Duels aériens disputés', r90('aerial_challenges_attempted'), 1, ''), ('Duels aériens gagnés %', rt('headers_won', 'aerial_challenges_attempted', 12), 0, ' %'), ip, pt, pp, pg, sp],
+     'WB': [bu, xa, pt, cr, pg, dr, sp, hw, tp, tq, ip], 'M': [bu, xa, pt, pp, pg, kp, dr, sp, hw, ('Tacles réussis', r90('tackles_completed'), 1, ''), ip],
+     'AM': [bu, xa, pt, pp, pg, kp, ('Grosses occasions créées', r90('clear_cut_chances_created'), 2, ''), dr, fs, sp, ad], 'W': [bu, bx, xa, pt, cr, kp, pg, dr, fs, sp, ad],
+     'ST': [bu, bx, ('Tirs cadrés', r90('shots_on_target'), 1, ''), xa, pt, kp, dr, sp, hw, ad]}
+GN = {'GK': 'Gardien', 'DC': 'Défenseur central', 'WB': 'Pistons / Latéraux', 'M': 'Milieu', 'AM': 'Milieu offensif', 'W': 'Ailier', 'ST': 'Attaquant'}
+GC = {'GK': 'Gardien', 'DC': 'Défenseur', 'WB': 'Piston', 'M': 'Milieu', 'AM': 'Milieu', 'W': 'Ailier', 'ST': 'Attaquant'}
+brut = lambda u: [m[1](TOT2[u]) for m in M[G[u]]]
+
+# ---- correction selon le niveau du championnat, mesuree dans la sauvegarde elle-meme.
+# On suit les joueurs presents les deux saisons : quand un joueur change de niveau, de combien bougent ses stats ?
+# Regression ponderee par les minutes, qui tient compte du retour a la moyenne. L'effet est retenu a proportion de sa solidite.
+import math
+
+
+def resoudre(X, y, w):
+    n = len(X[0]); A = [[sum(wi * x[i] * x[j] for x, wi in zip(X, w)) for j in range(n)] for i in range(n)]; b = [sum(wi * x[i] * yi for x, yi, wi in zip(X, y, w)) for i in range(n)]
+    I = [row[:] + [float(i == j) for j in range(n)] for i, row in enumerate(A)]
+    for i in range(n):
+        p_ = max(range(i, n), key=lambda k: abs(I[k][i])); I[i], I[p_] = I[p_], I[i]; d = I[i][i]
+        if abs(d) < 1e-12: return None
+        I[i] = [v / d for v in I[i]]
+        for k in range(n):
+            if k != i: m_ = I[k][i]; I[k] = [a - m_ * c for a, c in zip(I[k], I[i])]
+    inv = [row[n:] for row in I]; B = [sum(inv[i][j] * b[j] for j in range(n)) for i in range(n)]
+    e = [yi - sum(a * c for a, c in zip(x, B)) for x, yi in zip(X, y)]; s2 = sum(wi * v * v for wi, v in zip(w, e)) / max(1, len(y) - n)
+    return B, [math.sqrt(max(0, s2 * inv[i][i])) for i in range(n)]
+
+
+EFFET = {}; NBMOUV = 0
+if DEUX and '--sans-correction' not in sys.argv:
+    seuil2 = max(300, .4 * (sorted(TOT[u]['minutes'] for u in TOT if P[u]['club_uid'] in ligues[LIGUE]) or [0])[-1])
+    for g in M:
+        pa = [(S1[u], TOT[u]) for u in G if G[u] == g and S1[u]['minutes'] >= 900 and TOT[u]['minutes'] >= seuil2]
+        mv = sum(abs(b['lev'] - a['lev']) > 300 for a, b in pa); NBMOUV += mv
+        if mv < 25: continue
+        for i, m in enumerate(M[g]):
+            z = [(m[1](a), m[1](b), a, b) for a, b in pa]; z = [x for x in z if x[0] is not None and x[1] is not None]
+            if len(z) < 60: continue
+            mu, sd = st.mean(x[0] for x in z), st.pstdev([x[0] for x in z])
+            if not sd: continue
+            res = resoudre([(1, (x[3]['lev'] - x[2]['lev']) / 1000, (x[0] - mu) / sd, (x[2]['lev'] - MAFORCE) / 1000) for x in z], [(x[1] - x[0]) / sd for x in z], [min(x[3]['minutes'], 2000) for x in z])
+            if res and res[1][1]:
+                t_ = res[0][1] / res[1][1]; EFFET[g, i] = res[0][1] * max(0, 1 - 1 / (t_ * t_)) * sd if t_ else 0          # effet par 1000 points de niveau
+
+
+# la meme mesure pour chaque stat des fiches joueur : de combien une stat bouge quand un joueur change de niveau de championnat
+_P90 = {'bu': 'goals', 'xg': 'expected_goals', 'np': 'non_penalty_expected_goals', 'ti': 'shots', 'tc': 'shots_on_target', 'dr': 'dribbles', 'pd': 'assists', 'xa': 'expected_assists', 'kp': 'key_passes',
+        'kj': 'open_play_key_passes', 'oc': 'clear_cut_chances_created', 'pg': 'progressive_passes', 'pr': 'passes_completed', 'ce': 'crosses_completed', 'bp': 'possession_lost', 'br': 'possession_won',
+        'ps': 'pressures_completed', 'ta': 'tackles_completed', 'it': 'interceptions', 'dg': 'clearances', 'co': 'blocks', 'ag': 'headers_won', 'sp': 'high_intensity_sprints', 'km': 'distance_km'}
+_RAT = {'cv': ('goals', 'shots', 10), 'pp': ('passes_completed', 'passes_attempted', 50), 'tg': ('tackles_completed', 'tackles_attempted', 12), 'ar': ('headers_won', 'aerial_challenges_attempted', 12)}
+_FJS = {k: (lambda t, c=c: t.get(c, 0) / t['minutes'] * 90 if t['minutes'] else None) for k, c in _P90.items()}
+_FJS.update({k: (lambda t, a=a, b=b, m=m: 100 * t.get(a, 0) / t[b] if t.get(b, 0) >= m else None) for k, (a, b, m) in _RAT.items()})
+EFX = {}
+if EFFET:
+    for g in M:
+        pa = [(S1[u], TOT[u]) for u in G if G[u] == g and S1[u]['minutes'] >= 900 and TOT[u]['minutes'] >= seuil2]
+        if sum(abs(b['lev'] - a['lev']) > 300 for a, b in pa) < 25: continue
+        for k, fn in _FJS.items():
+            try: z = [(fn(a), fn(b), a, b) for a, b in pa]
+            except KeyError: continue
+            z = [x for x in z if x[0] is not None and x[1] is not None]
+            if len(z) < 60: continue
+            mu, sd = st.mean(x[0] for x in z), st.pstdev([x[0] for x in z])
+            if not sd: continue
+            res = resoudre([(1, (x[3]['lev'] - x[2]['lev']) / 1000, (x[0] - mu) / sd, (x[2]['lev'] - MAFORCE) / 1000) for x in z], [(x[1] - x[0]) / sd for x in z], [min(x[3]['minutes'], 2000) for x in z])
+            if res and res[1][1]:
+                t_ = res[0][1] / res[1][1]; e_ = res[0][1] * max(0, 1 - 1 / (t_ * t_)) * sd if t_ else 0
+                if e_: EFX.setdefault(g, {})[k] = round(e_, 4)
+if '--debug' in sys.argv:
+    for g_ in EFX: print('  fiches', g_, EFX[g_])
+if '--debug' in sys.argv:
+    for (g_, i_), e_ in sorted(EFFET.items()): print('  effet', g_, M[g_][i_][0], round(e_, 3), 'par 1000 points ; ecart-type', round(st.pstdev([x for x in (M[g_][i_][1](TOT2[u]) for u in TOT2 if G[u] == g_ and TOT2[u]['minutes'] >= REFMIN) if x is not None]), 3))
+
+
+def val(u):          # valeurs ramenees au niveau de MON championnat
+    g = G[u]; s = TOT2[u]
+    return [None if x is None else x if x == 0 or (g, i) not in EFFET else x + EFFET[g, i] * max(-1000, min(1000, MAFORCE - s['lev'])) / 1000 for i, x in enumerate(brut(u))]          # bornee a 1000 points : au-dela, aucun joueur observe ne permet de la mesurer
+
+
+REFP = {g: [u for u in TOT2 if G[u] == g and viv(u) and TOT2[u]['minutes'] >= REFMIN] for g in M}
+SR = {}
+for g in M:
+    V = [val(u) for u in REFP[g]]
+    for i in range(len(M[g])): SR[g, i] = sorted(v[i] for v in V if v[i] is not None)
+
+
+def pct(x, s): return None if x is None or not s else round(100 * (bisect.bisect_left(s, x) + bisect.bisect_right(s, x)) / 2 / len(s))
+
+
+note = lambda u: TOT[u]['note'] / TOT[u]['notes'] if TOT[u]['notes'] else 0
+RK = ('minutes starts goals assists expected_goals non_penalty_expected_goals shots shots_on_target dribbles expected_assists key_passes open_play_key_passes clear_cut_chances_created progressive_passes '
+      'passes_completed passes_attempted crosses_completed possession_lost possession_won pressures_completed tackles_completed tackles_attempted interceptions clearances blocks headers_won '
+      'aerial_challenges_attempted high_intensity_sprints distance_km fouls_against g_minutes g_goals_allowed g_expected_goals_prevented g_shots_on_target_faced g_clean_sheets g_starts').split()
+# noms : la sauvegarde ne les contient pas. Pays par identifiant fixe de la base du jeu ; nom de division seulement la ou le classement par niveau est sur.
+PAYS = {'765': ('Angleterre', ['Premier League', 'Championship', 'League One', 'League Two']), '796': ('Espagne', ['LaLiga', 'LaLiga 2']), '776': ('Italie', ['Serie A', 'Serie B']),
+        '771': ('Allemagne', ['Bundesliga', '2. Bundesliga']), '769': ('France', ['Ligue 1', 'Ligue 2', 'National']), '1651': ('Brésil', ['Brasileirão Série A']), '379': ('Mexique', ['Liga MX']),
+        '755': ('Autriche', ['Bundesliga (Autriche)', '2. Liga (Autriche)']), '390': ('États-Unis', ['Major League Soccer']), '799': ('Turquie', ['Süper Lig', '1. Lig']), '1649': ('Argentine', ['Liga Profesional']),
+        '788': ('Portugal', ['Liga Portugal']), '784': ('Pays-Bas', ['Eredivisie', 'Eerste Divisie']), '791': ('Russie', ['Premier League russe']), '1653': ('Colombie', ['Primera A']),
+        '116': ('Japon', ['J1 League', 'J2 League']), '757': ('Belgique', ['Pro League', 'Challenger Pro League']), '763': ('Tchéquie', ['Czech First League']), '786': ('Norvège', ['Eliteserien', '1. divisjon']),
+        '772': ('Grèce', ['Super League (Grèce)']), '793': ('Écosse', ['Premiership']), '761': ('Croatie', ['HNL']), '787': ('Pologne', ['Ekstraklasa']), '773': ('Hongrie', ['Nemzeti Bajnokság I']),
+        '1435': ('Australie', ['A-League']), '45': ('Afrique du Sud', ['Premiership (Afrique du Sud)']), '797': ('Suède', ['Allsvenskan']), '800': ('Ukraine', ['Premier League ukrainienne']),
+        '16': ('Égypte', ['Egyptian Premier League']), '768': ('Finlande', ['Veikkausliiga']), '795': ('Slovénie', ['Prva liga']), '1657': ('Uruguay', ['Liga AUF Uruguaya'])}
+LIGS = sorted(VIVIER, key=lambda c: -force(c)); LI = {c: i for i, c in enumerate(LIGS)}; _rang = C.Counter(); LIGINFO = []
+for c in LIGS:
+    nat = C.Counter(clubs[u]['nation_id'] for u in ligues[c] if u in clubs).most_common(1)[0][0]; _rang[nat] += 1
+    top = max((u for u in ligues[c] if u in clubs), key=lambda u: f(clubs[u]['reputation']))
+    pays, divs = PAYS.get(NATDB.get(nat, ''), ('', []))
+    tn = clubs[top]['short_name'] or clubs[top]['name']
+    nom = divs[_rang[nat] - 1] if _rang[nat] <= len(divs) else ('%s, championnat de %s' % (pays, tn) if pays else 'Championnat de %s' % tn)
+    LIGINFO.append([NATDB.get(nat, ''), 'D%d' % _rang[nat], tn, len(ligues[c]), nom, round(force(c) / 100, 1), 1 if force(c) >= MAFORCE - 1 else 0])
+rnd = lambda v: int(v) if abs(v - round(v)) < 1e-9 else round(v, 2)
+pool, MOI = [], {}
+for u, s in TOT2.items():
+    q = P[u]; mien = q['club_uid'] == UID
+    if not ((viv(u) and s['minutes'] >= POOLMIN) or (mien and s['minutes'] >= 90)): continue
+    g = G[u]; raw = brut(u); o = [pct(x, SR[g, i]) for i, x in enumerate(val(u))]
+    if sum(x is None for x in o) > 2 and not mien: continue
+    v = round(f(q['transfer_value']) * RR / 1e6, 1) if q['transfer_value_state'] == 'ok' else None
+    if v is not None and v < .3 and not mien: continue
+    cl = [x['value'] * RR / 1e6 for x in json.loads(q['contract_clauses'] or '[]') if x.get('kind') in ('minimum_fee_release', 'minimum_fee_release_foreign') and x.get('value')]
+    lg_ = club_ligue.get(q['club_uid'])
+    pool.append([u, q['name'], q['club_short_name'], int(f(q['age'])), int(f(q['height_cm'])), v, round(f(q['contract_wage']) * RR / 100) * 100, (q['contract_end'] or '')[:4],
+                 q['loan_parent_club_name'] if q['on_loan'] == 'true' else '', round(min(cl), 1) if cl else None, g, 1 if lg_ in ligues and force(lg_) >= MAFORCE - 1 else 0,
+                 round(s['minutes']), round(TOT[u]['minutes']), o, q['club_uid'], NATDB.get(q['nation_id'], ''), [rnd(s[k]) for k in RK],
+                 [int(TOT[u]['starts'] + TOT[u]['subs']), int(TOT[u]['starts']), round(note(u), 2), int(f(q['left_foot'])), int(f(q['right_foot'])), q['birth_date'] or '', q['natural_positions'] or '',
+                  q['accomplished_positions'] or '', q['contract_squad_status'] or '', (q['contract_start'] or '')[:10], (q['contract_end'] or '')[:10], LI.get(lg_, -1), int(TOT[u]['goals']), int(TOT[u]['assists']),
+                  (q['club_join_date'] or '')[:10], round(s['lev'])]])
+    if mien: MOI[u] = (o, [None if x is None else round(x, M[g][i][2]) for i, x in enumerate(raw)])
+PER = 'sur deux saisons' if DEUX else 'cette saison'
+COR = ('Centiles ramenés au niveau de ton championnat : la correction est mesurée dans ta sauvegarde, sur %d joueurs qui ont changé de niveau entre les deux saisons, et bornée pour les championnats très éloignés du tien.' % NBMOUV if EFFET
+       else 'Centiles sans correction selon la force du championnat : la sauvegarde ne contient pas deux saisons détaillées pour la mesurer.')
+print(f'Vivier : {len(VIVIER)} championnats, {len(pool)} joueurs | {PER} | minutes de reference : {REFMIN} | correction de niveau : {len(EFFET)} stats sur {NBMOUV} joueurs mobiles')
+
+# ====================================================================== 3. mon effectif
+mes = [u for u in TOT if P[u]['club_uid'] == UID]
+court = {}
+for u in mes: court[u] = P[u]['name'].split()[-1]
+dup = {n for n, k in C.Counter(court.values()).items() if k > 1}
+for u in mes:
+    if court[u] in dup: court[u] = P[u]['name'].split()[0][0] + '. ' + court[u]
+om = []
+for g in GN:
+    for u in sorted((u for u in MOI if G[u] == g), key=lambda u: -TOT[u]['minutes']):
+        s = TOT[u]; om.append([P[u]['name'], g, round(s['minutes']), round(s['goals']), round(s['assists']), round(note(u), 2), 0, MOI[u][0], MOI[u][1], u])
+KIND = {'league': 'L', 'cup': 'C', 'continental': 'E'}; sqk = {g: [] for g in GR}
+for u in mes:
+    for kind, g in KIND.items():
+        rows = [r for r in SS[u].get(kind, []) if r['club_uid'] == UID]
+        if not rows or g not in sqk: continue
+        t = lambda k: sum(f(r[k]) for r in rows); sot, ga = t('shots_on_target_faced'), t('goals_allowed')
+        sqk[g].append([court[u]] + [round(t(k), 2) for k in ('starts', 'substitute_appearances', 'minutes', 'goals', 'assists', 'expected_goals', 'expected_assists', 'possession_won', 'interceptions',
+                       'tackles_completed', 'headers_won', 'aerial_challenges_attempted', 'pressures_completed', 'fouls_made', 'mistakes_leading_to_goal')]
+                      + [round(sum(f(r['average_rating']) * f(r['rated_appearances']) for r in rows), 3), int(t('rated_appearances')), int(sot), int(sot - ga), int(ga), int(t('clean_sheets')), round(t('expected_goals_prevented'), 2)])
+
+# ---- les matchs officiels de la saison, avec le stock
+T = C.defaultdict(dict)
+for r in tm: T[r['date'], r['home_team_id']][r['team_id']] = r
+MT = []
+for r in sorted(fx, key=lambda r: r['date']):
+    if not (miens(r) and r['played'] and ok(r) and r['date'] <= JOUR and r['competition_id'] in GROUPE): continue
+    h = r['home_team_id'] == EQUIPE; g = T[r['date'], r['home_team_id']]; a = g.get(EQUIPE); b = next((v for t, v in g.items() if t != EQUIPE), None)
+    if a and a.get('expected_goals') is None: a = b = None
+    gf, ga = (r['home_goals'], r['away_goals']) if h else (r['away_goals'], r['home_goals'])
+    MT.append(dict(d=r['date'], h=h, o=(r['away_club_short_name'] if h else r['home_club_short_name']) or '?', oid=r['away_team_id'] if h else r['home_team_id'],
+                   ou=r['away_club_uid'] if h else r['home_club_uid'], c=r['competition_id'], g=GROUPE[r['competition_id']], gf=gf, ga=ga, a=a, b=b))
+PMK = C.defaultdict(list)
+for r in pm:
+    if r['minutes']: PMK[r['date'], r['opponent_team_id']].append(r)
+for m in MT: m['p'] = PMK.get((m['d'], m['oid']), []) if sum(r['minutes'] for r in PMK.get((m['d'], m['oid']), [])) > 900 else []
+
+# ---- le onze le plus aligne, place selon les postes reellement occupes
+PXY = {'goalkeeper': (.5, .9), 'defender_left': (.12, .69), 'defender_centre': (.5, .69), 'defender_right': (.88, .69), 'wing_back_left': (.1, .52), 'wing_back_right': (.9, .52),
+       'defensive_midfielder': (.5, .53), 'midfielder_left': (.14, .4), 'midfielder_centre': (.5, .4), 'midfielder_right': (.86, .4), 'attacking_midfielder_left': (.16, .2),
+       'attacking_midfielder_centre': (.5, .25), 'attacking_midfielder_right': (.84, .2), 'striker_centre': (.5, .09)}
+NAT2 = {'GK': 'goalkeeper', 'DL': 'defender_left', 'DC': 'defender_centre', 'DR': 'defender_right', 'WBL': 'wing_back_left', 'WBR': 'wing_back_right', 'DM': 'defensive_midfielder', 'ML': 'midfielder_left',
+        'MC': 'midfielder_centre', 'MR': 'midfielder_right', 'AML': 'attacking_midfielder_left', 'AMC': 'attacking_midfielder_centre', 'AMR': 'attacking_midfielder_right', 'STC': 'striker_centre'}
+tit = C.Counter(); posj = C.defaultdict(C.Counter)
+for m in MT:
+    for r in m['p']:
+        u = str(r['player_uid'])
+        if u in court and not r['entered_at_minute']: tit[u] += 1
+        if u in court and r['position'] in PXY: posj[u][r['position']] += r['minutes']
+if not tit:
+    for u in mes: tit[u] = TOT[u]['starts']
+poste = {u: (posj[u].most_common(1)[0][0] if posj[u] else NAT2.get((P[u]['natural_positions'] or P[u]['accomplished_positions']).split(';')[0], 'midfielder_centre')) for u in mes}
+gks = sorted((u for u in mes if poste[u] == 'goalkeeper'), key=lambda u: -tit[u])[:1]
+onze = gks + sorted((u for u in mes if poste[u] != 'goalkeeper'), key=lambda u: (-tit[u], -TOT[u]['minutes']))[:11 - len(gks)]
+xy = {}; parp = C.defaultdict(list)
+for u in onze: parp[poste[u]].append(u)
+for p_, us in parp.items():
+    x, y = PXY[p_]; n = len(us)
+    for i, u in enumerate(us): xy[court[u]] = [round(x + ((i - (n - 1) / 2) * min(.27, .6 / n) if .3 < x < .7 else 0), 3), round(y + ((i - (n - 1) / 2) * .1 if not .3 < x < .7 else 0), 3)]
+sq = [[court[u], GC[G[u]], 1 if u in onze else 0] + [0] * 15 for u in sorted(mes, key=lambda u: -TOT[u]['minutes'])]
+dsn = dict(C.Counter(G[u] for u in onze))
+
+# ---- forme, moral, pieds et attributs de MES joueurs (visibles dans le jeu pour son propre effectif)
+MOR = lambda v: 'Inconnu' if v < 2 else 'Très mauvais' if v < 5 else 'Mauvais' if v < 8 else 'Correct' if v < 11 else 'Bon' if v < 14 else 'Très bon' if v < 17 else 'Excellent'
+FOL = {'GK': 'Gardien', 'DC': 'Défenseur', 'WB': 'Piston', 'M': 'Milieu', 'AM': 'Meneur', 'W': 'Ailier', 'ST': 'Attaquant'}
+AT = [('Technique', [('Centres', 'crossing'), ('Contrôle', 'first_touch'), ('Dribbles', 'dribbling'), ('Finition', 'finishing'), ('Jeu de tête', 'heading'), ('Marquage', 'marking'), ('Passes', 'passing'),
+                     ('Tacles', 'tackling'), ('Technique', 'technique'), ('Tirs de loin', 'long_shots')]),
+      ('Mental', [('Agressivité', 'aggression'), ('Anticipation', 'anticipation'), ('Appels de balle', 'off_the_ball'), ('Concentration', 'concentration'), ('Courage', 'bravery'), ('Décisions', 'decisions'),
+                  ('Détermination', 'determination'), ('Inspiration', 'flair'), ('Jeu collectif', 'teamwork'), ('Leadership', 'leadership'), ('Placement', 'positioning'), ('Sang-froid', 'composure'),
+                  ('Vision du jeu', 'vision'), ('Volume de jeu', 'work_rate')]),
+      ('Physique', [('Accélération', 'acceleration'), ('Agilité', 'agility'), ('Détente verticale', 'jumping_reach'), ('Endurance', 'stamina'), ('Équilibre', 'balance'), ('Puissance', 'strength'),
+                    ('Qualités physiques', 'natural_fitness'), ('Vitesse', 'pace')])]
+ATG = [('Gardien', [('Prises de balle', 'handling'), ('Réflexes', 'reflexes'), ('Un contre un', 'one_on_ones'), ('Jeu aérien', 'aerial_reach'), ('Sorties aériennes', 'command_of_area'), ('Sorties au pied', 'rushing_out'),
+                    ('Communication', 'communication'), ('Dégagements', 'kicking'), ('Relances à la main', 'throwing'), ('Contrôle', 'first_touch'), ('Passes', 'passing')])] + AT[1:]
+forme, fm = [], {}
+for q in lire('players', '--managed-club', fmt='csv'):
+    u = q['uid']
+    if u not in court: continue
+    mo = int(f(q['raw_morale']))
+    forme.append([P[u]['name'], FOL[G[u]], int(f(q['age'])), round(TOT[u]['minutes']), (q['contract_end'] or '')[:4], round(f(q['raw_condition']) / 100), round(f(q['raw_match_sharpness']) / 100), mo, MOR(mo), int(f(q['raw_fatigue'])), ''])
+    fm[P[u]['name']] = [int(f(q['left_foot'])), int(f(q['right_foot'])), [[n, [[l, int(f(q['attributes_' + k]))] for l, k in a]] for n, a in (ATG if G[u] == 'GK' else AT)]]
+forme.sort(key=lambda x: -x[3])
+
+# ====================================================================== 4. tops, adversaires, duos
+def tops(kind, clubset, mn):
+    R, RM = {}, set()          # R : tous ceux qui ont joue ; RM : ceux qui ont assez de minutes
+    for u in G:
+        r = [x for x in SS[u].get(kind, []) if x['club_uid'] == P[u]['club_uid'] and x['club_uid'] in clubset]
+        if r and f(r[0]['minutes']) > 0:
+            R[u] = r[0]
+            if f(r[0]['minutes']) >= mn: RM.add(u)
+    v = lambda k: lambda u: f(R[u][k]); p9 = lambda k: lambda u: f(R[u][k]) / f(R[u]['minutes']) * 90
+    pc = lambda a, b, m: lambda u: 100 * f(R[u][a]) / f(R[u][b]) if f(R[u][b]) >= m else None
+    nt = ('Note moyenne', lambda u: f(R[u]['average_rating']) or None, 2, 1); q = max(.25, mn / 600)
+    gk = {u for u in RM if G[u] == 'GK'}; out = RM - gk; gkT = {u for u in R if G[u] == 'GK'}; outT = set(R) - gkT
+    TOTAUX = {'Buts', 'Passes décisives', 'xG', 'Passes D attendues', 'Buts évités', 'Invincibilités'}
+    cat = [('Stats offensives', out, [('Buts', v('goals'), 0, 1), ('Passes décisives', v('assists'), 0, 1), ('xG', v('expected_goals'), 1, 1), ('Passes D attendues', v('expected_assists'), 1, 1),
+                                      ('Buts moins xG', lambda u: f(R[u]['goals']) - f(R[u]['expected_goals']), 1, 1), ('Tirs cadrés / 90', p9('shots_on_target'), 2, 1), ('Passes clés / 90', p9('key_passes'), 2, 1),
+                                      ('Dribbles réussis / 90', p9('dribbles'), 2, 1), ('Centres réussis / 90', p9('crosses_completed'), 2, 1)]),
+           ('Stats défensives', out, [('Actions défensives réussies / 90', lambda u: (f(R[u]['tackles_completed']) + f(R[u]['interceptions']) + f(R[u]['blocks'])) / f(R[u]['minutes']) * 90, 1, 1),
+                                      ('Tacles réussis / 90', p9('tackles_completed'), 2, 1), ('Tacles gagnés', pc('tackles_completed', 'tackles_attempted', 15 * q), 0, 1, ' %'), ('Interceptions / 90', p9('interceptions'), 2, 1),
+                                      ('Duels aériens gagnés / 90', p9('headers_won'), 2, 1), ('Duels aériens gagnés (%)', pc('headers_won', 'aerial_challenges_attempted', 20 * q), 0, 1, ' %'),
+                                      ('Ballons récupérés / 90', p9('possession_won'), 1, 1)]),
+           ('Construction du jeu', out, [('Passes progressives / 90', p9('progressive_passes'), 1, 1), ('Précision des passes', pc('passes_completed', 'passes_attempted', 100 * q), 0, 1, ' %'),
+                                         ('Passes tentées / 90', p9('passes_attempted'), 0, 1), ('Courses intenses / 90', p9('high_intensity_sprints'), 1, 1), nt]),
+           ('Gardiens', gk, [('Buts évités', v('expected_goals_prevented'), 1, 1), ('Arrêts', lambda u: 100 * (1 - f(R[u]['goals_allowed']) / f(R[u]['shots_on_target_faced'])) if f(R[u]['shots_on_target_faced']) >= 20 * q else None, 0, 1, ' %'),
+                             ('Invincibilités', v('clean_sheets'), 0, 1), ('Buts encaissés / 90', p9('goals_allowed'), 2, -1), ('Précision des passes', pc('passes_completed', 'passes_attempted', 100 * q), 0, 1, ' %'), nt])]
+    res = []
+    for ln, U, sts in cat:
+        o = []
+        for s_ in sts:
+            l, fn, dc, sens = s_[:4]; un = s_[4] if len(s_) > 4 else ''
+            Uu = (gkT if U is gk else outT) if l in TOTAUX else U
+            x = {u: fn(u) for u in Uu}; x = {u: a for u, a in x.items() if a is not None}
+            ordre_ = sorted(x, key=lambda u: (-sens * x[u], f(R[u]['minutes'])))          # a egalite, celui qui a le moins joue passe devant
+            moi_ = next(((P[u]['name'], round(x[u], dc), i_ + 1) for i_, u in enumerate(ordre_) if P[u]['club_uid'] == UID), None)
+            o.append([l, dc, [[P[u]['name'], P[u]['club_short_name'], round(x[u], dc), P[u]['club_uid'], round(f(R[u]['minutes']))] for u in ordre_[:10]], un, sum(1 for a in x.values() if a > 0) if l in ('Buts', 'Passes décisives', 'Invincibilités') else len(x), moi_])
+        res.append([ln, len(U), o])
+    return res
+
+
+LCLUBS = set(ligues[LIGUE]); PAYS = {u for u, c in clubs.items() if c['nation_id'] == clubs[UID]['nation_id']}
+jl = len([m for m in MT if m['g'] == 'L']); tmin = max(90, round(.4 * 90 * jl / 10) * 10)
+TOPS = [['le championnat', 'L', tmin, tops('league', LCLUBS, tmin), 0]]
+if 'C' in GR: TOPS.append(['les coupes nationales', 'C', 90, tops('cup', PAYS, 90), 1])
+if 'E' in GR:
+    ec = {str(r[k]) for c in MESCOMPS if GROUPE[c] == 'E' for r in CFX[c] if ok(r) for k in ('home_club_uid', 'away_club_uid') if r.get(k)}
+    TOPS.append(['la coupe continentale', 'E', 90, tops('continental', ec, 90), 1])
+
+# ---- les 14 stats d'equipe, toujours les memes
+S14 = [('Points par match', 'pts', '', 2, 1), ('Buts marqués', 'gf', '', 2, 1), ('Buts encaissés', 'ga', '', 2, -1), ('xG créés', 'x', '', 2, 1), ('xG concédés', 'xa', '', 2, -1), ('Tirs', 'sh', '', 1, 1),
+       ('Tirs concédés', 'sa', '', 1, -1), ('Grosses occasions', 'cc', '', 1, 1), ('Grosses occasions concédées', 'cca', '', 1, -1), ('Passes dernier tiers', 'ft', '', 0, 1), ('Possession', 'po', ' %', 0, 1),
+       ('Centres réussis', 'cr', ' %', 1, 1), ('Tirs contrés', 'bl', ' %', 0, -1), ('Duels aériens gagnés', 'ae', ' %', 0, 1)]
+
+
+def ligne(gf, ga, a, b):
+    v = dict(pts=3 if gf > ga else int(gf == ga), gf=gf, ga=ga)
+    if a and b and a.get('expected_goals') is not None and b.get('expected_goals') is not None:
+        v.update(x=a['expected_goals'], xa=b['expected_goals'], sh=a['shots'], sa=b['shots'], cc=a['clear_cut_chances'], cca=b['clear_cut_chances'], ft=a['final_third_passes'], po=a['possession_percent'],
+                 cr=(a['crosses_completed'], a['crosses_attempted']), bl=(a['blocked_shots'], a['shots']), ae=(a['headers_won'], a['aerial_challenges_attempted']))
+    return v
+
+
+def moy(R):
+    o = {}
+    for _, k, _, _, _ in S14:
+        q = [r[k] for r in R if r.get(k) is not None]
+        o[k] = None if not q else (100 * sum(x[0] for x in q) / max(1, sum(x[1] for x in q)) if isinstance(q[0], tuple) else st.mean(q))
+    return o
+
+
+def ecart(R, k):
+    q = [r[k] for r in R if r.get(k) is not None]; q = [100 * x[0] / x[1] for x in q if x[1]] if q and isinstance(q[0], tuple) else q
+    return (st.pstdev(q) if len(q) > 1 else 0) or 1
+
+
+CT = {}
+for cid in CTM:
+    CT[cid] = C.defaultdict(dict)
+    for r in CTM[cid]:
+        if ok(r): CT[cid][r['date'], r['home_team_id']][r['team_id']] = r
+
+
+def lignes_compet(cids, fin):
+    R = []
+    for cid in cids:
+        for r in CFX[cid]:
+            if not (ok(r) and r['played'] and r['date'] < fin): continue
+            g = CT[cid].get((r['date'], r['home_team_id']), {}); a, b = g.get(r['home_team_id']), g.get(r['away_team_id'])
+            if a and b and a.get('expected_goals') is not None:
+                R.append((r, ligne(r['home_goals'], r['away_goals'], a, b), ligne(r['away_goals'], r['home_goals'], b, a)))
+    return R
+
+
+def classement(fin):
+    Pt = C.defaultdict(lambda: [0, 0, 0])
+    for r in CFX[LIGUE]:
+        if ok(r) and r['played'] and r['date'] < fin:
+            for t, x, y in ((r['home_team_id'], r['home_goals'], r['away_goals']), (r['away_team_id'], r['away_goals'], r['home_goals'])):
+                Pt[t][0] += 3 if x > y else int(x == y); Pt[t][1] += x - y; Pt[t][2] += x
+    c = sorted(Pt, key=lambda t: [-z for z in Pt[t]]); return (c.index(EQUIPE) + 1 if EQUIPE in c else None), Pt[EQUIPE][0], c, Pt
+
+
+# ---- fiche de chaque equipe, competition par competition
+demain = str(jour(JOUR) + dt.timedelta(days=1)); _, _, ordre, Pts = classement(demain)
+
+
+def fiches(cids, nom, garder=None, phase=None):          # phase : clubs de la phase principale, pour ne pas compter les tours preliminaires
+    Pt = C.defaultdict(lambda: [0, 0, 0]); TMi = C.defaultdict(lambda: dict(R=[], F=[]))
+    for r in sorted((dict(x, _c=c) for c in cids for x in CFX.get(c, [])), key=lambda r: r['date']):
+        if not ok(r) or (phase is not None and not (str(r.get('home_club_uid')) in phase and str(r.get('away_club_uid')) in phase)): continue
+        for t, uid, nm in ((r['home_team_id'], r['home_club_uid'], r['home_club_short_name']), (r['away_team_id'], r['away_club_uid'], r['away_club_short_name'])): TMi[t].update(u=uid, n=nm or '?')
+        if not r['played'] or r['date'] > JOUR: continue
+        g = CT.get(r['_c'], {}).get((r['date'], r['home_team_id']), {}); H, A = r['home_team_id'], r['away_team_id']
+        for t, o, x, y, h in ((H, A, r['home_goals'], r['away_goals'], 1), (A, H, r['away_goals'], r['home_goals'], 0)):
+            TMi[t]['R'].append(ligne(x, y, g.get(t), g.get(o))); TMi[t]['F'].append([r['date'], o, h, x, y])
+            Pt[t][0] += 3 if x > y else int(x == y); Pt[t][1] += x - y; Pt[t][2] += x
+    ordre = sorted(TMi, key=lambda t: [-z for z in Pt[t]])
+    M_ = {t: [None if (v := moy(TMi[t]['R']))[k] is None else round(v[k], d) for _, k, _, d, _ in S14] for t in TMi}
+    moy_l = moy([x for t in TMi for x in TMi[t]['R']])
+    proch = sorted([r['date'], r['away_team_id'] if r['home_team_id'] == EQUIPE else r['home_team_id'], int(r['home_team_id'] == EQUIPE)] for c in cids for r in CFX.get(c, []) if miens(r) and ok(r) and (not r['played'] or r['date'] > JOUR))
+    advt, XI = [], {}
+    for t in ordre:
+        if garder is not None and t not in garder and t != EQUIPE: continue
+        q = TMi[t]; rk = []
+        for i, (_, _, _, _, sens) in enumerate(S14):
+            v = sorted((M_[x][i] for x in TMi if M_[x][i] is not None), reverse=sens > 0); rk.append(v.index(M_[t][i]) + 1 if M_[t][i] is not None else None)
+        cu = str(q['u']); js = [u for u in TOT if P[u]['club_uid'] == cu]
+        pl = sorted((u for u in js if TOT[u]['minutes'] >= tmin and TOT[u]['notes']), key=lambda u: -note(u))[:5]
+        advt.append([t, q['n'], q['u'], ordre.index(t) + 1, Pt[t][0], len(q['R']), [[x[0], TMi[x[1]]['n'], x[2], x[3], x[4]] for x in q['F'][-5:]], M_[t], rk,
+                     [[P[u]['name'], GC[G[u]], round(TOT[u]['minutes']), round(TOT[u]['goals']), round(TOT[u]['expected_goals'], 1), round(note(u), 2)] for u in pl]])
+        gk1 = sorted((u for u in js if G[u] == 'GK'), key=lambda u: -TOT[u]['minutes'])[:1]
+        XI[t] = [[P[u]['name'], (P[u]['natural_positions'] or P[u]['accomplished_positions']).split(';')[0], round(TOT[u]['starts']), round(TOT[u]['minutes']), round(note(u), 2), round(TOT[u]['goals'])]
+                 for u in gk1 + sorted((u for u in js if G[u] != 'GK'), key=lambda u: (-TOT[u]['starts'], -TOT[u]['minutes']))[:10]]
+    return {'t': advt, 'avg': [None if moy_l[k] is None else round(moy_l[k], d) for _, k, _, d, _ in S14], 's': [[l, u, d, sens] for l, _, u, d, sens in S14], 'next': proch[:6], 'om': EQUIPE, 'xi': XI,
+            'n': len(ordre), 'nom': nom}, proch
+
+
+adv, prochains = fiches([LIGUE], ['du championnat', 'de championnat', 'Championnat'])
+advt = adv['t']; advx = {'L': adv}
+_ce0 = C.Counter(str(q[k]) for c in MESCOMPS if GROUPE[c] == 'E' for q in CFX.get(c, []) if q['date'] >= DEBUT for k in ('home_club_uid', 'away_club_uid') if q.get(k)); EUR_ = [u for u, n in _ce0.items() if n >= 6]
+_eu = [c for c in MESCOMPS if GROUPE[c] == 'E']; _cp = [c for c in MESCOMPS if GROUPE[c] == 'C']
+if _eu:
+    q_, _ = fiches(_eu, ['de la coupe continentale', 'de coupe continentale', 'Coupe continentale'], phase=set(EUR_) if len(EUR_) >= 8 else None)
+    if any(t[0] == EQUIPE for t in q_['t']) and len(q_['t']) >= 3: advx['E'] = q_
+if _cp:          # en coupe, trop d'equipes : seulement celles que tu dois encore affronter
+    _, p_ = fiches(_cp, [])
+    if p_:
+        q_, _ = fiches(_cp, ['de la coupe', 'de coupe', 'Coupe nationale'], garder={x[1] for x in p_})
+        if any(t[0] == EQUIPE for t in q_['t']) and len(q_['t']) >= 2: advx['C'] = q_
+
+# ---- comparer et combiner : huit axes communs, et qui a joue avec qui
+AX = [('Buts', bu), ('Création', xa), ('Progression', pg), ('Précision', pp), ('Dribbles', dr), ('Courses', sp), ('Jeu aérien', hw), ('Défense', ad)]
+SRc = {g: [sorted(x for x in (m[1](TOT2[u]) for u in REFP[g]) if x is not None) for _, m in AX] for g in M if g != 'GK'}
+avec = [i for i, m in enumerate(MT) if m['p']]; rang_m = {i: k for k, i in enumerate(avec)}; duo_pl = []
+for o in om:
+    if o[1] == 'GK': continue
+    u = o[9]; iv = {}
+    for i in avec:
+        for r in MT[i]['p']:
+            if str(r['player_uid']) == u: s0 = r['entered_at_minute'] or 0; iv[rang_m[i]] = [s0, s0 + r['minutes']]
+    duo_pl.append([o[0], o[1], [pct(m[1](TOT2[u]), SRc[o[1]][k]) for k, (_, m) in enumerate(AX)], iv, []])
+duo = {'ax': [a for a, _ in AX], 'pl': duo_pl, 'pos': [],
+       'mt': [[MT[i]['d'], 3 if MT[i]['gf'] > MT[i]['ga'] else int(MT[i]['gf'] == MT[i]['ga']), round(MT[i]['a']['expected_goals'], 2) if MT[i]['a'] else 0, round(MT[i]['b']['expected_goals'], 2) if MT[i]['b'] else 0] for i in avec]}
+
+# ====================================================================== 5. rapport mensuel et analyse de chaque match
+fr = lambda x, d: ('%.*f' % (d, x)).replace('.', ',')
+pcn = lambda x, y, mn=1: 100 * x / y if y >= mn else None
+ANA = [('xG créés', lambda a, b: a['expected_goals'], 1, 2, ''), ('xG concédés', lambda a, b: b['expected_goals'], -1, 2, ''), ('Tirs', lambda a, b: a['shots'], 1, 0, ''), ('Tirs concédés', lambda a, b: b['shots'], -1, 0, ''),
+       ('Tirs cadrés', lambda a, b: pcn(a['shots_on_target'], a['shots'], 5), 1, 0, ' %'), ('Grosses occasions', lambda a, b: a['clear_cut_chances'], 1, 0, ''), ('Grosses occasions concédées', lambda a, b: b['clear_cut_chances'], -1, 0, ''),
+       ('Passes dans le dernier tiers', lambda a, b: a['final_third_passes'], 1, 0, ''), ('Centres réussis', lambda a, b: pcn(a['crosses_completed'], a['crosses_attempted'], 8), 1, 0, ' %'),
+       ("Tirs contrés par l'adversaire", lambda a, b: pcn(a['blocked_shots'], a['shots'], 5), -1, 0, ' %'), ('Duels aériens gagnés', lambda a, b: pcn(a['headers_won'], a['aerial_challenges_attempted'], 8), 1, 0, ' %'),
+       ('Tacles réussis', lambda a, b: pcn(a['tackles_completed'], a['tackles_attempted'], 6), 1, 0, ' %'), ('Fautes commises', lambda a, b: a['fouls_made'], -1, 0, '')]
+BASE = []
+for _, fn, _, _, _ in ANA:
+    v = [x for x in (fn(q['a'], q['b']) for q in MT if q['a'] and q['b']) if x is not None]
+    BASE.append((st.mean(v), st.pstdev(v) or 1) if len(v) >= 5 else None)
+POSTE = {'goalkeeper': 'G', 'defender_left': 'DG', 'defender_centre': 'DC', 'defender_right': 'DD', 'wing_back_left': 'PG', 'wing_back_right': 'PD', 'defensive_midfielder': 'MDF', 'midfielder_left': 'MG',
+         'midfielder_centre': 'MC', 'midfielder_right': 'MD', 'attacking_midfielder_left': 'AG', 'attacking_midfielder_centre': 'MO', 'attacking_midfielder_right': 'AD', 'striker_centre': 'BU'}
+DET = [('Tirs', 'shots'), ('Tirs cadrés', 'shots_on_target'), ('Grosses occasions', 'clear_cut_chances'), ('Corners', 'corners'), ('Passes réussies', 'passes_completed'), ('Centres réussis', 'crosses_completed'),
+       ('Tacles réussis', 'tackles_completed'), ('Duels aériens gagnés', 'headers_won'), ('Fautes', 'fouls_made'), ('Hors-jeu', 'offsides')]
+for m in MT: m['v'] = ligne(m['gf'], m['ga'], m['a'], m['b'])
+
+
+def analyse(m):
+    a, b = m['a'], m['b']; bon, mauvais = [], []; pl = lambda n: 's' if n > 1 else ''
+    d = m['gf'] - a['expected_goals']
+    if abs(d) >= 1: (bon if d > 0 else mauvais).append((9, 'Finition : %d but%s pour %s xG' % (m['gf'], pl(m['gf']), fr(a['expected_goals'], 2))))
+    d = m['ga'] - b['expected_goals']
+    if abs(d) >= 1: (mauvais if d > 0 else bon).append((9, '%d but%s encaissé%s pour %s xG concédés' % (m['ga'], pl(m['ga']), pl(m['ga']), fr(b['expected_goals'], 2))))
+    for (l, fn, sens, dc, u), bs in zip(ANA, BASE):
+        x = fn(a, b)
+        if x is None or bs is None: continue
+        z = sens * (x - bs[0]) / bs[1]
+        if abs(z) >= .8: (bon if z > 0 else mauvais).append((abs(z), '%s : %s%s, contre %s%s en moyenne cette saison' % (l, fr(x, dc), u, fr(bs[0], dc), u)))
+    top = lambda L: [t for _, t in sorted(L, key=lambda q: -q[0])[:4]]
+    return top(bon), top(mauvais)
+
+
+def detail(m):
+    a, b = m['a'], m['b']; o = {'v': [list(m['v'][k]) if isinstance(m['v'].get(k), tuple) else m['v'].get(k) for _, k, _, _, _ in S14]}
+    if a and b: o['ok'], o['ko'] = analyse(m); o['po'] = [a['possession_percent'], b['possession_percent']]; o['s'] = [[l, a[k], b[k]] for l, k in DET]
+    p = sorted(m['p'], key=lambda r: -(r['rating'] or 0))
+    if p: o['p'] = [[r['player_name'], POSTE.get(r['position'], ''), r['minutes'], r['rating'], r['goals'] or 0, r['assists'] or 0, 0 if r['entered_at_minute'] else 1] for r in p]
+    return o
+
+
+MOIS = []
+for y in sorted({m['d'][:7] for m in MT}):
+    suiv = f'{int(y[:4]) + (y[5:] == "12")}-{int(y[5:]) % 12 + 1:02d}-01'; R = [m for m in MT if m['d'][:7] == y]
+    rang, pts, _, _ = classement(suiv); LR = lignes_compet([LIGUE], suiv); lr = [x for _, a, b in LR for x in (a, b)]; l = moy(lr); crr = {}
+    for g in GR:
+        rr_ = [x for _, a, b in lignes_compet([c for c in MESCOMPS if GROUPE[c] == g], suiv) for x in (a, b)]
+        crr[g] = None if len(rr_) < 20 else [[None if (mo := moy(rr_))[k] is None else round(mo[k], 3) for _, k, _, _, _ in S14], [round(ecart(rr_, k), 4) for _, k, _, _, _ in S14], len(rr_) // 2]
+    MOIS.append(dict(v=5, m=y, ok=JOUR >= suiv, jour=min(JOUR, suiv), rang=rang, pts=pts, n=len(R), cr=crr, sd=[round(ecart(lr, k), 4) if lr else 1 for _, k, _, _, _ in S14],
+                     s=[[n, None, None, None, None if l[k] is None else round(l[k], d), d, u, sens, 0] for n, k, u, d, sens in S14],
+                     x=[[m['d'], m['o'], int(m['h']), LIB[m['g']][0], m['gf'], m['ga'], *((round(m['v']['x'], 2), round(m['v']['xa'], 2)) if 'x' in m['v'] else (None, None)), m['ou'], m['g'], detail(m), m['c']] for m in R], j=[]))
+
+# ====================================================================== 5 bis. le collectif, phase par phase
+# Une seule comparaison pour l'instant : les equipes de mon championnat.
+NIV = [LIGUE] + [c for c in MESCOMPS if GROUPE[c] == 'E']
+_ce = C.Counter(str(q[k]) for c in NIV[1:] for q in CFX.get(c, []) if q['date'] >= DEBUT for k in ('home_club_uid', 'away_club_uid') if q.get(k))
+EUR = sorted(u for u, n in _ce.items() if n >= 6)          # les clubs de la phase principale, pas ceux sortis aux tours preliminaires
+for cid in NIV:
+    if cid not in CFX:
+        CFX[cid] = verser('matchs-%d' % cid, lire('fixtures', '--competition', str(cid)), ('date', 'home_team_id', 'away_team_id'), m_fx)
+        CTM[cid] = verser('equipes-%d' % cid, lire('team-match-stats', '--competition', str(cid)), ('date', 'home_team_id', 'team_id'), m_tm)
+FK = ('possession_percent final_third_passes progressive_passes expected_goals shots clear_cut_chances crosses_completed crosses_attempted corners shots_on_target blocked_shots '
+      'tackles_completed tackles_attempted headers_won aerial_challenges_attempted').split()
+XE, XN, XU = {}, {}, {}
+for cid in NIV:
+    Tm = C.defaultdict(dict)
+    for q in CTM[cid]:
+        if DEBUT <= q['date'] <= JOUR: Tm[q['date'], q['home_team_id']][q['team_id']] = q
+    for q in CFX[cid]:
+        if not (q['played'] and DEBUT <= q['date'] <= JOUR): continue
+        g = Tm.get((q['date'], q['home_team_id']), {}); a, b = g.get(q['home_team_id']), g.get(q['away_team_id'])
+        if not (a and b) or a.get('expected_goals') is None or b.get('expected_goals') is None: continue
+        for t, me, op, gf, ga, n, uq in ((q['home_team_id'], a, b, q['home_goals'], q['away_goals'], q['home_club_short_name'], q.get('home_club_uid')), (q['away_team_id'], b, a, q['away_goals'], q['home_goals'], q['away_club_short_name'], q.get('away_club_uid'))):
+            x = XE.setdefault((cid, t), C.Counter()); x['m'] += 1; x['gf'] += gf; x['ga'] += ga; x['pts'] += 3 if gf > ga else int(gf == ga); XN[cid, t] = n or '?'; XU[cid, t] = str(uq)
+            for k in FK: x['f_' + k] += me.get(k) or 0; x['a_' + k] += op.get(k) or 0
+XE = {k: v for k, v in XE.items() if v['m'] >= 3}
+MOIK = (LIGUE, EQUIPE); LL = [k for k in XE if k[0] == LIGUE]; AA = list(XE)
+pm_ = lambda q: lambda x: x[q] / x['m']
+pq = lambda a, b: lambda x: 100 * x[a] / x[b] if x[b] else 0
+RCOL = [('Construction', 'Possession', pm_('f_possession_percent'), 1, 0, ' %'), ('Construction', 'Passes dernier tiers', pm_('f_final_third_passes'), 1, 0, ''), ('Construction', "Passes vers l'avant", pm_('f_progressive_passes'), 1, 0, ''),
+        ('Création', 'xG', pm_('f_expected_goals'), 1, 2, ''), ('Création', 'Tirs', pm_('f_shots'), 1, 1, ''), ('Création', 'Grosses occasions', pm_('f_clear_cut_chances'), 1, 1, ''),
+        ('Création', 'Centres réussis', pq('f_crosses_completed', 'f_crosses_attempted'), 1, 1, ' %'), ('Création', 'Corners', pm_('f_corners'), 1, 1, ''),
+        ('Finition', 'Buts', pm_('gf'), 1, 2, ''), ('Finition', 'Buts moins xG', lambda x: (x['gf'] - x['f_expected_goals']) / x['m'], 1, 2, ''), ('Finition', 'Tirs cadrés', pq('f_shots_on_target', 'f_shots'), 1, 0, ' %'),
+        ('Finition', 'Tirs contrés', pq('f_blocked_shots', 'f_shots'), 0, 0, ' %'),
+        ('Défense', 'xG concédés', pm_('a_expected_goals'), 0, 2, ''), ('Défense', 'Tirs concédés', pm_('a_shots'), 0, 1, ''), ('Défense', 'Grosses occasions concédées', pm_('a_clear_cut_chances'), 0, 1, ''),
+        ('Défense', 'Centres concédés', pm_('a_crosses_attempted'), 0, 0, ''), ('Défense', 'Tacles réussis', pq('f_tackles_completed', 'f_tackles_attempted'), 1, 0, ' %'),
+        ('Défense', 'Duels aériens gagnés', pq('f_headers_won', 'f_aerial_challenges_attempted'), 1, 0, ' %'),
+        ('Gardien', 'Buts encaissés', pm_('ga'), 0, 2, ''), ('Gardien', 'Encaissés sous les xG', lambda x: (x['a_expected_goals'] - x['ga']) / x['m'], 1, 2, '')]
+def collectif(MOIK, LL):
+    AA = LL
+    col, colx, cteams, ccor = [], {'n': len(LL), 'N': len(AA), 'intro': '', 'phrase': '', 'pri': [], 'cor': ''}, [], []
+    if MOIK in XE:
+        me = XE[MOIK]; e_ = lambda n: '1er' if n == 1 else '%de' % n; faibles = []; forts = []
+        for ph, l, fn, hi, d, u in RCOL:
+            v = fn(me); rk = lambda S: 1 + sum((fn(XE[k]) > v + 1e-9) if hi else (fn(XE[k]) < v - 1e-9) for k in S)
+            ml = st.mean(fn(XE[k]) for k in LL); col.append([ph, l, round(v, d), round(ml, d), rk(LL), rk(AA), d, u, round(st.mean(fn(XE[k]) for k in AA), d)])
+            (faibles if col[-1][4] / len(LL) >= .6 else forts if col[-1][4] / len(LL) <= .25 else []).append(col[-1])
+        cteams = [[NOM if k == MOIK else XN[k], round(XE[k]['f_expected_goals'] / XE[k]['m'], 2), round(XE[k]['a_expected_goals'] / XE[k]['m'], 2), XE[k]['pts'], XE[k]['gf'], XE[k]['ga'],
+                   round(XE[k]['f_expected_goals'], 1), round(XE[k]['a_expected_goals'], 1), XU.get(k, '')] for k in LL]
+        txt = lambda c: '%s%s' % (fr(c[2], c[6]), c[7])
+        colx['intro'] = 'Rang parmi les %d équipes de ton championnat, sur les matchs de championnat joués depuis le début de la saison.' % len(LL)
+        colx['pri'] = ['<b>%s.</b> %s par match, %s sur %d du championnat, où la moyenne est de %s%s.' % (c[1], txt(c), e_(c[4]), len(LL), fr(c[3], c[6]), c[7])
+                       for c in sorted(faibles, key=lambda c: -c[4])[:4]]
+        ph_ = []
+        if forts: b = min(forts, key=lambda c: (c[4], c[5])); ph_.append('<b>Ton point fort : %s.</b> %s par match, %s sur %d du championnat.' % (b[1].lower(), txt(b), e_(b[4]), len(LL)))
+        d_ = me['ga'] - me['a_expected_goals']
+        if d_ <= -2: ph_.append('Tu as encaissé %d buts pour %s xG concédés : attends-toi à en prendre un peu plus.' % (me['ga'], fr(me['a_expected_goals'], 1)))
+        if d_ >= 2: ph_.append('Tu as encaissé %d buts pour %s xG concédés : tu en prends plus que tes adversaires n\'en méritent.' % (me['ga'], fr(me['a_expected_goals'], 1)))
+        d_ = me['gf'] - me['f_expected_goals']
+        if d_ <= -2: ph_.append('Tu as marqué %d buts pour %s xG créés : la finition te coûte des points.' % (me['gf'], fr(me['f_expected_goals'], 1)))
+        if d_ >= 2: ph_.append('Tu as marqué %d buts pour %s xG créés : ta finition est au-dessus de tes occasions, ce rythme est difficile à tenir.' % (me['gf'], fr(me['f_expected_goals'], 1)))
+        colx['phrase'] = ' '.join(ph_)
+        if len(AA) >= 12:
+            for l, q in (('Passes dernier tiers', 'final_third_passes'), ('Tirs', 'shots'), ('Possession', 'possession_percent'), ('xG', 'expected_goals'), ('Grosses occasions', 'clear_cut_chances'), ('Corners', 'corners'),
+                         ("Passes vers l'avant", 'progressive_passes'), ('Centres tentés', 'crosses_attempted'), ('Tacles réussis', 'tackles_completed'), ('Têtes gagnées', 'headers_won')):
+                xs = [(XE[k]['f_' + q] - XE[k]['a_' + q]) / XE[k]['m'] for k in AA]; ys = [XE[k]['pts'] / XE[k]['m'] for k in AA]
+                if len(set(xs)) > 1 and len(set(ys)) > 1: ccor.append([l, round(st.correlation(xs, ys), 2)])
+            ccor.sort(key=lambda x: -x[1]); colx['cor'] = 'Les %d équipes de ton championnat. Proche de 1 : lien fort. Proche de 0 : aucun lien. Avec peu de matchs joués, ces liens bougent beaucoup.' % len(AA)
+        colx['forts'] = [[c[1], txt(c), c[4]] for c in sorted(forts, key=lambda c: (c[4], c[5]))[:3]]; colx['faibles'] = [[c[1], txt(c), c[4]] for c in sorted(faibles, key=lambda c: -c[4])[:3]]
+    return col, colx, cteams, ccor
+
+
+col, colx, cteams, ccor = collectif(MOIK, LL)
+colE = None
+for cid in NIV[1:]:
+    L2 = [k for k in XE if k[0] == cid]
+    if (cid, EQUIPE) in XE and len(L2) >= 8:
+        q = collectif((cid, EQUIPE), L2); tr = lambda x: x.replace('de ton championnat', 'de ta coupe continentale').replace('du championnat', 'de la coupe continentale').replace('de championnat', 'de coupe continentale') if isinstance(x, str) else [tr(y) for y in x] if isinstance(x, list) else x
+        colE = {'col': q[0], 'colx': {**{k: tr(v) for k, v in q[1].items()}, 'moy': 'Moyenne de la coupe'}, 'teams': q[2], 'cor': q[3]}; break
+print(f'Collectif : {len(LL)} équipes du championnat')
+
+# ====================================================================== 5 bis b. la tactique enregistree : formation, mentalite, roles
+MENT = {'very_defensive': 'très défensive', 'defensive': 'défensive', 'cautious': 'prudente', 'balanced': 'équilibrée', 'positive': 'positive', 'attacking': 'offensive', 'very_attacking': 'très offensive'}
+ROLE = {'Goalkeeper': 'Gardien', 'Ball-Playing Goalkeeper': 'Gardien relanceur', 'Sweeper Keeper': 'Gardien libéro', 'No-Nonsense Goalkeeper': 'Gardien sans fioritures', 'Line-Holding Keeper': 'Gardien sur sa ligne',
+        'Centre-Back': 'Défenseur central', 'Ball-Playing Centre-Back': 'Défenseur central relanceur', 'Covering Centre-Back': 'Défenseur central en couverture', 'Stopping Centre-Back': 'Défenseur central stoppeur',
+        'No-Nonsense Centre-Back': 'Défenseur central strict', 'Wide Centre-Back': 'Défenseur central excentré', 'Overlapping Centre-Back': 'Défenseur central qui dédouble', 'Advanced Centre-Back': 'Défenseur central avancé',
+        'Full-Back': 'Latéral', 'Wing-Back': 'Latéral offensif', 'Advanced Wing-Back': 'Latéral offensif avancé', 'Inverted Wing-Back': 'Latéral inversé', 'Inverted Full-Back': 'Latéral inversé',
+        'Holding Full-Back': 'Latéral défensif', 'Pressing Full-Back': 'Latéral au pressing', 'Playmaking Wing-Back': 'Latéral meneur de jeu', 'Holding Wing-Back': 'Latéral offensif prudent',
+        'Defensive Midfielder': 'Milieu défensif', 'Deep-Lying Playmaker': 'Meneur de jeu reculé', 'Half-Back': 'Demi-centre', 'Screening Defensive Midfielder': 'Milieu défensif sentinelle',
+        'Pressing Defensive Midfielder': 'Milieu défensif au pressing', 'Dropping Defensive Midfielder': 'Milieu défensif qui décroche',
+        'Central Midfielder': 'Milieu central', 'Box-to-Box Midfielder': 'Milieu relayeur', 'Pressing Central Midfielder': 'Milieu central au pressing', 'Screening Central Midfielder': 'Milieu central sentinelle',
+        'Advanced Playmaker': 'Meneur de jeu avancé', 'Midfield Playmaker': 'Meneur de jeu', 'Channel Midfielder': 'Milieu de couloir', 'Wide Central Midfielder': 'Milieu central excentré',
+        'Attacking Midfielder': 'Milieu offensif', 'Free Role': 'Électron libre', 'Second Striker': 'Deuxième attaquant', 'Tracking Attacking Midfielder': 'Milieu offensif qui défend',
+        'Winger': 'Ailier', 'Inside Forward': 'Attaquant intérieur', 'Inside Winger': 'Ailier intérieur', 'Wide Forward': 'Attaquant excentré', 'Playmaking Winger': 'Ailier meneur de jeu',
+        'Wide Midfielder': 'Milieu excentré', 'Tracking Winger': 'Ailier qui défend', 'Wide Outlet Winger': 'Ailier de contre',
+        'Centre Forward': 'Avant-centre', 'Channel Forward': 'Attaquant de couloir', 'Deep-Lying Forward': 'Attaquant en retrait', 'Target Forward': 'Pivot', 'Poacher': 'Renard des surfaces',
+        'False Nine': 'Faux neuf', 'Tracking Centre Forward': 'Avant-centre qui défend', 'Central Outlet Centre Forward': 'Avant-centre de contre', 'Splitting Outlet Centre Forward': 'Avant-centre de contre excentré'}
+# ce qu'un role demande : les stats du modele du poste qui comptent double pour ce role (un choix de l'outil, affiche dans la page)
+DEMANDE = [('Ball-Playing', ['Précision passes', 'Passes progressives', 'Passes tentées']), ('Stopping', ['Tacles gagnés', 'Duels aériens gagnés %', 'Actions déf. réussies']), ('No-Nonsense', ['Tacles gagnés', 'Duels aériens gagnés %']),
+           ('Covering', ['Interceptions PAdj']), ('Wing-Back', ['Passes D attendues', 'Centres réussis', 'Passes progressives', 'Courses intenses']), ('Full-Back', ['Tacles tentés PAdj', 'Tacles gagnés', 'Interceptions PAdj']),
+           ('Pressing', ['Tacles réussis', 'Interceptions PAdj', 'Courses intenses', 'Tacles tentés PAdj']), ('Box-to-Box', ['Courses intenses', 'Passes progressives', 'Buts']),
+           ('Playmak', ['Passes clés', 'Passes progressives', 'Précision passes', 'Passes D attendues']), ('Defensive Midfielder', ['Interceptions PAdj', 'Tacles réussis', 'Précision passes']),
+           ('Screening', ['Interceptions PAdj', 'Tacles réussis']), ('Half-Back', ['Interceptions PAdj', 'Précision passes']), ('Inside Forward', ['Buts', 'Buts moins xG', 'Dribbles réussis']),
+           ('Wide Forward', ['Buts', 'Buts moins xG', 'Dribbles réussis']), ('Winger', ['Passes D attendues', 'Centres réussis', 'Dribbles réussis']), ('Poacher', ['Buts', 'Tirs cadrés', 'Buts moins xG']),
+           ('Centre Forward', ['Buts', 'Tirs cadrés']), ('Channel Forward', ['Buts', 'Courses intenses', 'Dribbles réussis']), ('Deep-Lying Forward', ['Passes D attendues', 'Passes clés']), ('False Nine', ['Passes D attendues', 'Passes clés']),
+           ('Target Forward', ['Duels aériens gagnés']), ('Second Striker', ['Buts', 'Passes clés']), ('Attacking Midfielder', ['Passes clés', 'Passes D attendues']), ('Sweeper Keeper', ['Passes tentées'])]
+tac, dsr, tacn = None, {}, {}
+SLOTS = []
+try:
+    TT = lire('tactics', '--managed-club'); tac = next((x for x in TT if x.get('index') == 0), TT[0] if TT else None)
+except SystemExit: tac = None
+if tac:
+    par = C.defaultdict(list)
+    for sl in tac['slots']:
+        ip_ = next((x for x in sl['in_possession_positions'] if x in GPOS), None) or {5: 'wing_back_right', 6: 'wing_back_left'}.get((sl.get('in_possession_positions_code') or [None])[0])
+        op_ = next((x for x in sl['out_of_possession_positions'] if x in GPOS), None) or ip_
+        if ip_ or op_: SLOTS.append([ip_ or op_, op_ or ip_, GPOS[op_ or ip_]])
+        p_ = next((x for x in sl['in_possession_positions'] + sl['out_of_possession_positions'] if x in GPOS), None)
+        if p_: par[GPOS[p_]].append([r_ for r_ in (sl.get('in_possession_role'), sl.get('out_of_possession_role')) if r_])
+    for g, rs in par.items():
+        tacn[g] = len(rs); noms = []; w = {}
+        for r_ in [x for y in rs for x in y]:
+            fr_ = ROLE.get(r_, r_)
+            if fr_ not in noms: noms.append(fr_)
+            for cle, stats in DEMANDE:
+                if cle in r_:
+                    for st_ in stats: w[st_] = 2
+        dsr[g] = [', '.join(noms).lower() if noms else 'aucun rôle lu pour ce poste', w]
+    TACTXT = '%s, mentalité %s' % ((tac.get('name') or '').split(' - ')[0].strip() or 'Tactique sans nom', MENT.get(tac.get('mentality'), tac.get('mentality') or 'inconnue'))
+    if tacn: dsn = tacn
+else: TACTXT = ''
+# le onze de reference (Effectif, Choix du DS) : a chaque place de la tactique, le joueur qui y a le plus joue cette saison, les six derniers matchs comptant double
+_cote = lambda p_: -1 if p_.endswith('_left') else 1 if p_.endswith('_right') else 0
+_min = lambda u, sl, src: sum(m_ for p_, m_ in src.get(u, {}).items() if p_ in (sl[0], sl[1]) or (GPOS.get(p_) == sl[2] and _cote(p_) == _cote(sl[0])))
+if len(SLOTS) == 11:
+    _T = sorted(((_min(u, sl, POSR) + _min(u, sl, POSJ), i, u) for i, sl in enumerate(SLOTS) for u in mes), reverse=True); _pris, _place = set(), {}
+    for m_, i, u in _T:
+        if m_ > 0 and i not in _place and u not in _pris: _place[i] = u; _pris.add(u)
+    for i, sl in enumerate(SLOTS):
+        if i not in _place:
+            c_ = sorted((u for u in mes if u not in _pris and G[u] == sl[2]), key=lambda u: -TOT[u]['minutes'])
+            if c_: _place[i] = c_[0]; _pris.add(c_[0])
+    if len(_place) >= 9:
+        onze = [_place[i] for i in sorted(_place)]; xy.clear(); _par = C.defaultdict(list)
+        for i in sorted(_place): _par[SLOTS[i][0] if SLOTS[i][0] in PXY else SLOTS[i][1]].append(_place[i])
+        for p_, us in _par.items():
+            x, y = PXY.get(p_, (.5, .5)); n = len(us)
+            for i, u in enumerate(us): xy[court[u]] = [round(x + ((i - (n - 1) / 2) * min(.27, .6 / n) if .3 < x < .7 else 0), 3), round(y + ((i - (n - 1) / 2) * .1 if not .3 < x < .7 else 0), 3)]
+        for q_, u in zip(sq, sorted(mes, key=lambda u: -TOT[u]['minutes'])): q_[2] = 1 if u in onze else 0
+for q_ in om: q_[6] = 1 if q_[9] in onze else 0          # titulaire : sert au Choix du DS
+if len(SLOTS) != 11:          # pas de tactique lue : on place la formation la plus alignee
+    SLOTS = []; gen = {'GK': ['goalkeeper'], 'DC': ['defender_centre'], 'WB': ['wing_back_left', 'wing_back_right'], 'M': ['midfielder_centre'], 'AM': ['attacking_midfielder_centre'],
+                       'W': ['attacking_midfielder_left', 'attacking_midfielder_right'], 'ST': ['striker_centre']}
+    for g_, n_ in dsn.items():
+        for i_ in range(n_): p_ = gen[g_][i_ % len(gen[g_])]; SLOTS.append([p_, p_, g_])
+print('Tactique :', TACTXT or 'non lue')
+
+# ====================================================================== 5 ter. le verdict : une synthese ecrite a partir des chiffres ci-dessus
+import html as _h
+E = _h.escape; li = lambda L: ''.join('<li>%s</li>' % x for x in L) or '<li>Rien de net pour l\'instant.</li>'
+mc = lambda o: (lambda v: round(st.mean(v)) if v else None)([x for x in o if x is not None])
+rang0, pts0, _, _ = classement(demain); V_, N_, D_ = (sum(1 for m in MT if (m['gf'] > m['ga']) == a and (m['gf'] == m['ga']) == b) for a, b in ((True, False), (False, True), (False, False)))
+v1 = '<h2>Où en est ton équipe</h2><div class="kpi"><b>%s</b><p>du championnat avec %d points. Toutes compétitions : %d victoires, %d nuls, %d défaites en %d matchs officiels.</p></div>' % (
+    '–' if rang0 is None else '1er' if rang0 == 1 else '%de' % rang0, pts0, V_, N_, D_, len(MT))
+v1 += '<h3>Ce que ton équipe fait bien</h3><ul class="v-ok">%s</ul><h3>Ce qui la freine</h3><ul class="v-ko">%s</ul>' % (
+    li('<b>%s</b> : %s par match, %s du championnat' % (E(a), b, '1er' if c == 1 else '%de' % c) for a, b, c in colx.get('forts', [])),
+    li('<b>%s</b> : %s par match, %s sur %d' % (E(a), b, '%de' % c, len(LL)) for a, b, c in colx.get('faibles', [])))
+if colx['phrase']: v1 += '<p>%s</p>' % colx['phrase']
+niv = sorted(((g, round(st.mean(x for x in (mc(MOI[u][0]) for u in onze if G[u] == g and u in MOI) if x is not None))) for g in GN
+              if any(G[u] == g and u in MOI and mc(MOI[u][0]) is not None for u in onze)), key=lambda x: x[1])
+v2 = ('<h2>Ta tactique et ton effectif</h2><p><b>%s.</b> Rôles lus dans la sauvegarde : %s.</p>' % (E(TACTXT), E(' ; '.join(dsr[g][0] for g in GN if g in dsr and dsr[g][1] or g in dsr and not dsr[g][0].startswith('aucun')))) if TACTXT else '<h2>Ton effectif</h2>') + '<p class="mut">Niveau de tes titulaires à chaque poste : la moyenne de leurs centiles, face aux joueurs du même poste des championnats jouables.</p>'
+v2 += ''.join('<div class="tr"><span class="nm">%s</span><span class="br"><i style="width:%d%%"></i></span><b>%d</b></div>' % (GN[g], x, x) for g, x in reversed(niv))
+enf = sorted((u for u in mes if TOT[u]['minutes'] >= POOLMIN and TOT[u]['notes']), key=lambda u: -note(u))[:3]
+v2 += '<h3>Tes hommes forts</h3><ul class="v-ok">%s</ul>' % li('<b>%s</b> : %s de note moyenne en %d minutes' % (E(P[u]['name']), fr(note(u), 2), TOT[u]['minutes']) for u in enf)
+alerte = ['<b>%s</b> : condition à %d %%' % (E(x[0]), x[5]) for x in forme if x[5] < 90][:2] + ['<b>%s</b> : moral %s' % (E(x[0]), x[8].lower()) for x in forme if x[7] <= 10][:1]
+v2 += '<h3>À surveiller</h3><ul class="v-ko">%s</ul>' % li(alerte)
+v3 = '<h2>Ce que disent les chiffres pour la suite</h2>'
+if niv:
+    g0 = niv[0][0]; plaf = max(1.0, 1.3 * max([f(P[u]['transfer_value']) * RR / 1e6 for u in mes if P[u]['transfer_value_state'] == 'ok'] or [1]))
+    cand = sorted((p for p in pool if p[10] == g0 and p[15] != UID and not p[8] and 21 <= p[3] <= 29 and p[5] is not None and p[5] <= plaf and p[12] >= REFMIN and mc(p[14]) is not None), key=lambda p: -mc(p[14]))[:3]
+    v3 += '<h3>Le poste à renforcer : %s</h3><p>C\'est ton poste le plus faible (%d sur 100). Trois profils de 21 à 29 ans, à moins de %s M€, soit environ la valeur de ton joueur le plus cher :</p><ul>%s</ul>' % (
+        GN[g0].lower(), niv[0][1], fr(plaf, 1), li('<b>%s</b>, %s, %d ans, %s M€ : %d de moyenne' % (E(p[1]), E(p[2]), p[3], fr(p[5], 1), mc(p[14])) for p in cand))
+if prochains:
+    t_ = next((a for a in advt if a[0] == prochains[0][1]), None)
+    if t_:
+        w = sorted((x for x in zip(t_[8], [s_[0] for s_ in S14], t_[7]) if x[0]), key=lambda x: -x[0])[:2]
+        v3 += '<h3>Prochain adversaire : %s</h3><p>%s du championnat. Ses deux points les plus faibles :</p><ul>%s</ul>' % (E(t_[1]), '1er' if t_[3] == 1 else '%de' % t_[3], li('<b>%s</b> : %de sur %d' % (E(l), r_, len(advt)) for r_, l, _ in w))
+v3 += ('<h3>Méthode et limites</h3><p class="mut">Tout vient de ta sauvegarde au %s/%s/%s, Un centile de 85 veut dire meilleur que 85 %% des joueurs du même poste dans les %d championnats '
+       'jouables de la sauvegarde, %s. %s Les phrases de cette page sont produites par des règles fixes à partir des chiffres : ce sont des constats, pas des avis. '
+       'Avec peu de matchs joués, les classements bougent vite.</p>') % (JOUR[8:], JOUR[5:7], JOUR[:4], len(VIVIER), PER, COR)
+verdict = [v1, v2, v3]
+
+# ====================================================================== 6. logos et drapeaux : lus dans le pack installe pour le jeu, s'il y en a un
+LOGOS, DRAP, LK, LOGOSG = {}, {}, {}, {}
+CC = {}
+COULEURS = {'paris saint germain': ('#004170', '#DA291C'), 'paris fc': ('#14387F', '#FFFFFF'), 'marseille': ('#2FAEE0', '#FFFFFF'), 'lyon': ('#1F3A93', '#DA291C'), 'monaco': ('#E51B22', '#FFFFFF'),
+    'lille': ('#E01E13', '#20325F'), 'lens': ('#FFD100', '#E30613'), 'rennes': ('#E13327', '#111111'), 'nice': ('#E30613', '#111111'), 'nantes': ('#FCD405', '#00A651'), 'strasbourg': ('#009FE3', '#FFFFFF'),
+    'toulouse': ('#5A2D82', '#FFFFFF'), 'brest': ('#E30613', '#FFFFFF'), 'reims': ('#E30613', '#FFFFFF'), 'montpellier': ('#F58220', '#002B5C'), 'saint etienne': ('#009E60', '#FFFFFF'), 'auxerre': ('#FFFFFF', '#1D4F9F'),
+    'angers': ('#111111', '#FFFFFF'), 'havre': ('#79BCE7', '#1A2A5A'), 'metz': ('#6E0F12', '#FFFFFF'), 'lorient': ('#F58220', '#111111'), 'bordeaux': ('#0A1F44', '#FFFFFF'),
+    'arsenal': ('#EF0107', '#FFFFFF'), 'chelsea': ('#034694', '#FFFFFF'), 'liverpool': ('#C8102E', '#00B2A9'), 'man city': ('#6CABDD', '#FFFFFF'), 'manchester city': ('#6CABDD', '#FFFFFF'), 'man utd': ('#DA291C', '#111111'),
+    'manchester united': ('#DA291C', '#111111'), 'tottenham': ('#FFFFFF', '#132257'), 'newcastle': ('#111111', '#FFFFFF'), 'aston villa': ('#670E36', '#95BFE5'), 'west ham': ('#7A263A', '#1BB1E7'), 'everton': ('#003399', '#FFFFFF'),
+    'brighton': ('#0057B8', '#FFFFFF'), 'wolves': ('#FDB913', '#231F20'), 'crystal palace': ('#1B458F', '#C4122E'), 'fulham': ('#FFFFFF', '#111111'), 'brentford': ('#E30613', '#FFFFFF'), 'nottingham forest': ('#DD0000', '#FFFFFF'),
+    'bournemouth': ('#DA291C', '#111111'), 'leeds': ('#FFFFFF', '#1D428A'), 'leicester': ('#003090', '#FDBE11'), 'southampton': ('#D71920', '#FFFFFF'), 'reading': ('#004494', '#FFFFFF'), 'sunderland': ('#EB172B', '#FFFFFF'),
+    'burnley': ('#6C1D45', '#99D6EA'), 'sheffield united': ('#EE2737', '#FFFFFF'), 'sheffield wednesday': ('#4482D0', '#FFFFFF'), 'west brom': ('#122F67', '#FFFFFF'), 'norwich': ('#FFF200', '#00A650'), 'watford': ('#FBEE23', '#ED2127'),
+    'middlesbrough': ('#E11B22', '#FFFFFF'), 'ipswich': ('#3A64A3', '#FFFFFF'), 'hull': ('#F5A12D', '#111111'), 'celtic': ('#16973B', '#FFFFFF'),
+    'real madrid': ('#FFFFFF', '#FEBE10'), 'barcelona': ('#A50044', '#004D98'), 'atletico': ('#CB3524', '#FFFFFF'), 'sevilla': ('#FFFFFF', '#D4021D'), 'betis': ('#0BB363', '#FFFFFF'), 'valencia': ('#FFFFFF', '#EE3524'),
+    'villarreal': ('#FFE667', '#005187'), 'athletic club': ('#EE2523', '#FFFFFF'), 'real sociedad': ('#0067B1', '#FFFFFF'), 'girona': ('#CD2534', '#FFFFFF'),
+    'juventus': ('#111111', '#FFFFFF'), 'inter': ('#0068A8', '#111111'), 'milan': ('#FB090B', '#111111'), 'napoli': ('#12A0D7', '#FFFFFF'), 'roma': ('#8E1F2F', '#F0BC42'), 'lazio': ('#87D8F7', '#FFFFFF'),
+    'atalanta': ('#1E71B8', '#111111'), 'fiorentina': ('#482E92', '#FFFFFF'), 'torino': ('#8A1E03', '#FFFFFF'), 'bologna': ('#A21C26', '#1A2F48'),
+    'bayern': ('#DC052D', '#FFFFFF'), 'dortmund': ('#FDE100', '#111111'), 'leipzig': ('#DD0741', '#FFFFFF'), 'leverkusen': ('#E32221', '#111111'), 'eintracht frankfurt': ('#E1000F', '#111111'), 'stuttgart': ('#FFFFFF', '#E32219'),
+    'wolfsburg': ('#65B32E', '#FFFFFF'), 'schalke': ('#004D9D', '#FFFFFF'), 'hamburg': ('#0A3F86', '#FFFFFF'), 'werder': ('#1D9053', '#FFFFFF'), 'union berlin': ('#EB1923', '#FFD500'), 'pauli': ('#5B3A29', '#FFFFFF'),
+    'freiburg': ('#E2001A', '#111111'), 'hoffenheim': ('#1961B5', '#FFFFFF'),
+    'ajax': ('#D2122E', '#FFFFFF'), 'psv': ('#ED1C24', '#FFFFFF'), 'feyenoord': ('#E30613', '#FFFFFF'), 'porto': ('#00428C', '#FFFFFF'), 'benfica': ('#E83030', '#FFFFFF'), 'sporting cp': ('#008057', '#FFFFFF'),
+    'galatasaray': ('#A90432', '#FDB912'), 'fenerbahce': ('#FFED00', '#002D72'), 'besiktas': ('#111111', '#FFFFFF'), 'brugge': ('#0055A4', '#111111'), 'anderlecht': ('#51297D', '#FFFFFF'),
+    'union saint gilloise': ('#FFD700', '#0033A0'), 'sturm graz': ('#111111', '#FFFFFF'), 'salzburg': ('#D11241', '#FFFFFF'), 'goteborg': ('#0066B3', '#FFFFFF'), 'sparta praha': ('#A41034', '#FFFFFF'),
+    'slavia praha': ('#E31B23', '#FFFFFF'), 'shakhtar': ('#F58220', '#111111'), 'dinamo zagreb': ('#0A4EA2', '#FFFFFF'), 'olympiacos': ('#E30613', '#FFFFFF'), 'boca juniors': ('#003087', '#F3B229'),
+    'river plate': ('#FFFFFF', '#E4002B'), 'flamengo': ('#C52613', '#111111'), 'palmeiras': ('#006437', '#FFFFFF'), 'zenit': ('#0C75BC', '#FFFFFF')}
+import unicodedata, urllib.parse
+_plat = lambda t_: re.sub(r'[^a-z0-9]+', ' ', unicodedata.normalize('NFD', t_ or '').encode('ascii', 'ignore').decode().lower()).strip()
+_CLES = sorted(COULEURS, key=lambda k: -len(k))
+
+
+def pastille(u):
+    c = clubs.get(u, {}); nom = c.get('short_name') or c.get('name') or '?'; mots = [w for w in re.split(r'[\s\-]+', nom) if w and w.lower() not in ('de', 'du', 'des', 'la', 'le', 'les', 'of', 'the', 'del', 'di', 'da', 'do', 'e', 'y', 'und', 'et')]
+    ini = (mots[0][:3] if len(mots) == 1 else ''.join(w[0] for w in mots)[:4]).upper() if mots else '?'
+    plats = (' ' + _plat(c.get('short_name')) + ' ', ' ' + _plat(c.get('name')) + ' '); a, b = next((COULEURS[k] for k in _CLES if any(' ' + k + ' ' in p_ for p_ in plats)), ('#334155', '#64748b'))
+    svg = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'><clipPath id='c'><circle cx='20' cy='20' r='18.5'/></clipPath><g clip-path='url(#c)'><rect width='20' height='40' fill='%s'/><rect x='20' width='20' height='40' fill='%s'/></g>"
+           "<circle cx='20' cy='20' r='18.5' fill='none' stroke='#0d111a' stroke-width='2'/><text x='20' y='%s' font-family='Arial,Helvetica,sans-serif' font-size='%s' font-weight='700' text-anchor='middle' fill='#fff' stroke='#0d111a' stroke-width='3.2' paint-order='stroke' stroke-linejoin='round'>%s</text></svg>"
+           % (a, b, 25 if len(ini) < 4 else 24, 14 if len(ini) < 4 else 11, ini.replace('&', '&amp;').replace('<', '')))
+    return 'data:image/svg+xml,' + urllib.parse.quote(svg, safe="/:=' ")
+
+try:
+    if '--sans-logos' in sys.argv: raise ImportError
+    from PIL import Image
+    import base64, io
+    idx = {}
+    for r in RACINES:
+        for d in glob.glob(os.path.join(r, 'Football Manager 2*', 'graphics')):
+            for base, _, fs_ in os.walk(d):
+                for n in fs_:
+                    if n.startswith('TCM') and n.endswith('.png'): idx[n[:-4]] = os.path.join(base, n)
+    cache = os.path.join(STOCK, 'logos-nets-2.json'); LGC = json.load(open(cache, encoding='utf-8')) if os.path.exists(cache) else {}
+
+    def petit(cle, fichier, w, h, couleurs=48):
+        if cle not in LGC:
+            fp = idx.get(fichier)
+            if not fp: LGC[cle] = ''
+            else:
+                im = Image.open(fp).convert('RGBA'); im.thumbnail((w, h), Image.LANCZOS)
+                b = io.BytesIO(); im.save(b, 'WEBP', quality=80, method=6); LGC[cle] = 'data:image/webp;base64,' + base64.b64encode(b.getvalue()).decode()
+        return LGC[cle]
+    if idx:
+        gros = {UID} | {str(t[2]) for a_ in advx.values() for t in a_['t']} | {str(m['ou']) for m in MT if m['ou']}
+        for u in gros | {p[15] for p in pool} | {x[3] for t in TOPS for c in t[3] for s_ in c[2] for x in s_[2]}:
+            v = petit('c' + u, 'TCM1_' + clubs.get(u, {}).get('unique_id', u), 48, 48, 0)          # petit : net quand il est affiche en petit
+            if v: LOGOS['c' + u] = v
+            if v and u in gros: LOGOSG['c' + u] = petit('g' + u, 'TCM1_' + clubs.get(u, {}).get('unique_id', u), 104, 104, 0)          # grand : pour les en-tetes
+        for n in {p[16] for p in pool if p[16]}:
+            v = petit('f' + n, 'TCM3_' + n, 40, 27, 0)
+            if v: DRAP[n] = v
+        for c in MESCOMPS:
+            v = petit('k%d' % c, 'TCM2_%s' % DBID.get(c, ''), 56, 56, 0)
+            if v: LK['k%d' % c] = v; LK.setdefault('k' + GROUPE[c], v) if GROUPE[c] == 'L' else None
+        json.dump(LGC, open(cache, 'w', encoding='utf-8'))
+    print(f'Logos : {len(LOGOS)} clubs, {len(DRAP)} drapeaux, {len(LK)} competitions')
+except ImportError:
+    print('Logos : non charges, la page affichera des pastilles aux couleurs des clubs.')
+ISO = {'1649': 'ar', '796': 'es', '390': 'us', '1651': 'br', '769': 'fr', '765': 'gb-eng', '776': 'it', '771': 'de', '1653': 'co', '797': 'se', '116': 'jp', '1657': 'uy', '788': 'pt', '791': 'ru', '757': 'be',
+       '379': 'mx', '45': 'za', '787': 'pl', '793': 'gb-sct', '755': 'at', '786': 'no', '800': 'ua', '784': 'nl', '772': 'gr', '763': 'cz', '799': 'tr', '761': 'hr', '768': 'fi', '16': 'eg', '364': 'ca', '1435': 'au',
+       '773': 'hu', '1438': 'nz', '795': 'si', '38': 'ng', '34': 'ma', '135': 'kr', '801': 'gb-wls', '21': 'gh', '789': 'ie', '764': 'dk', '41': 'sn', '24': 'ci', '133': 'sa', '1654': 'ec', '802': 'rs', '759': 'ba',
+       '114': 'ir', '798': 'ch', '11': 'cm', '5': 'dz', '752': 'al', '31': 'ml', '1655': 'py', '144': 'uz', '53': 'cd', '785': 'gb-nir', '1437': 'fj', '377': 'jm', '51': 'tn', '794': 'sk', '110': 'cn', '1658': 've',
+       '23': 'gw', '790': 'ro', '217945': 'xk', '12': 'cv', '1652': 'cl', '22': 'gn', '20': 'gm', '129': 'kp', '382': 'pa', '6': 'ao', '115': 'iq', '375': 'ht', '774': 'is', '9': 'bf', '387': 'sr', '760': 'bg',
+       '132': 'qa', '62002127': 'me', '781': 'mk', '1656': 'pe', '770': 'ge', '141': 'ph', '780': 'lu', '113': 'id', '775': 'il', '49': 'cg', '140': 'th', '1650': 'bo', '380': 'cw', '54': 'zm', '50': 'tg', '117': 'jo',
+       '758': 'by', '123': 'lb', '137': 'sy', '43': 'sl', '754': 'am', '779': 'lt', '52': 'ug', '17': 'gq', '142527': 'do', '25': 'ke', '55': 'zw', '48': 'tz', '389': 'tt', '130': 'om', '107': 'bh', '19': 'ga',
+       '121': 'kg', '7': 'bj', '1662': 'ps', '376': 'hn', '783': 'md', '32': 'mr', '762': 'cy', '120': 'kw', '777': 'lv', '30': 'mw', '366': 'cr', '756': 'az', '373': 'gt', '119': 'kz', '766': 'ee', '35': 'mz',
+       '753': 'ad', '13': 'cf', '27': 'lr', '145': 'vn', '792': 'sm', '782': 'mt', '29': 'mg', '10': 'bi', '36': 'na', '106': 'af', '18': 'et', '39': 'rw', '919586': 'km', '917502': 'mq', '917498': 'gp'}
+for n in {p[16] for p in pool if p[16]} | {l_[0] for l_ in LIGINFO if l_[0]}:
+    if n not in DRAP and n in ISO: DRAP[n] = 'https://cdn.jsdelivr.net/npm/flag-icons@7/flags/4x3/%s.svg' % ISO[n]
+# sans logo : une pastille ronde avec les initiales et les deux couleurs du club
+for u in {UID} | {str(t[2]) for a_ in advx.values() for t in a_['t']} | {str(m['ou']) for m in MT if m['ou']} | {p[15] for p in pool} | {x[3] for t in TOPS for c in t[3] for s_ in c[2] for x in s_[2]} | {str(x) for x in (EUR if 'EUR' in globals() else [])} | {str(t_[8]) for t_ in cteams} | ({str(t_[8]) for t_ in colE['teams']} if colE else set()):
+    if 'c' + u not in LOGOS and u in clubs: LOGOS['c' + u] = pastille(u)
+    if u in clubs:          # les deux couleurs connues du club, pour les cartes a partager
+        _p = (' ' + _plat(clubs[u].get('short_name')) + ' ', ' ' + _plat(clubs[u].get('name')) + ' '); _c = next((COULEURS[k] for k in _CLES if any(' ' + k + ' ' in x_ for x_ in _p)), None)
+        if _c: CC[u] = _c
+
+# ====================================================================== 7. la page
+an = int(JOUR[:4]); y1 = an if JOUR[5:7] <= '06' else an + 1
+if not any(p[7] == str(y1) for p in pool): y1 = an
+D = {'cfg': {'club': NOM, 'uid': UID, 'jour': JOUR, 'comps': [[g, LIB[g][1], LIB[g][0]] for g in GR], 'y1': str(y1), 'y2': str(y1 + 1), 'pmin': POOLMIN, 'pmax': max(POOLMIN + 300, round(MX * 1.2 / 100) * 100),
+             'rmin': REFMIN, 'nviv': len(VIVIER), 'tac': TACTXT, 'per': PER, 'cor': COR, 'efx': EFX, 'maforce': round(MAFORCE), 'nmouv': NBMOUV, 'saison': (lambda d0: str(d0.year) if d0.month <= 4 else '%d-%02d' % (d0.year, (d0.year + 1) % 100))(jour(DEBUT) + dt.timedelta(days=30)), 'rk': RK, 'ligs': LIGINFO, 'lig': LI.get(LIGUE, -1), 'eur': EUR, 'form': dsn, 'slots': SLOTS, 'posj': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSJ.items() if u in G and P[u]['club_uid'] == UID},
+             'posr': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSR.items() if u in G and P[u]['club_uid'] == UID}, 'nrec': len(_dj)}, 'colE': colE, 'dsr': dsr,
+     'all': [], 'pl': [], 'g': None, 'col': col, 'colx': colx, 'cor': ccor, 'teams': cteams, 'verdict': verdict, 'prog': None, 'nref': 0, 'k': [],
+     'gk': {g: [GN[g], len(REFP[g]), [[m[0], m[2], m[3]] for m in M[g]]] for g in GN}, 'om': om, 'pool': pool, 'sq': sq, 'sqk': sqk, 'xy': xy, 'dsn': dsn, 'forme': forme, 'fm': fm,
+     'tops': TOPS, 'adv': adv, 'advx': advx, 'duo': duo, 'lg': LOGOS, 'lgG': LOGOSG, 'fl': DRAP, 'cc': CC}
+rapj = json.dumps({'m': MOIS, 'lg': {**{k: v for k, v in LOGOS.items()}, **LK}, 'om': 'c' + UID}, ensure_ascii=False, separators=(',', ':')).replace('<', '\\u003c')
+t = open(os.path.join(ICI, 'modele.html'), encoding='utf-8').read()
+page = t.replace('§PER§', PER).replace('§COR§', COR).replace('__DATA__', json.dumps(D, ensure_ascii=False, separators=(',', ':')).replace('<', '\\u003c')).replace('id="rapj">[]</script>', 'id="rapj">' + rapj + '</script>')
+SORTIE = arg('--sortie', os.path.join(ICI, 'tableau.html')); open(SORTIE, 'w', encoding='utf-8', newline='\n').write(page)
+print(f'{len(MT)} matchs officiels, dont {len(avec)} avec le detail des joueurs. {len(om)} joueurs de ton effectif analyses.')
+print('Tableau de bord :', SORTIE)
