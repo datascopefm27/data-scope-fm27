@@ -342,6 +342,8 @@ for u in G:          # les deux saisons ensemble : c'est la base des centiles
 viv = lambda u: club_ligue.get(P[u]['club_uid']) in VIVIER
 mins = sorted(TOT2[u]['minutes'] for u in TOT2 if P[u]['club_uid'] in ligues[LIGUE])      # sur MON championnat : les calendriers different d'un pays a l'autre
 MX = mins[int(.9 * len(mins))] if mins else 900                        # un titulaire regulier a joue a peu pres ca
+_mc = sorted(TOT[u]['minutes'] for u in TOT if P[u]['club_uid'] in ligues[LIGUE] and TOT[u]['minutes'] > 0); _mp = sorted(S1[u]['minutes'] for u in S1 if P[u]['club_uid'] in ligues[LIGUE] and S1[u]['minutes'] > 0)
+REFC = max(270, round(.5 * (_mc[int(.9 * len(_mc))] if _mc else 900) / 10) * 10); REFP = max(270, round(.5 * (_mp[int(.9 * len(_mp))] if _mp else 900) / 10) * 10)      # seuils pour une saison seule
 REFMIN = max(270, round((.3 if DEUX else .5) * MX / 10) * 10); POOLMIN = max(180, round((.22 if DEUX else .3) * MX / 10) * 10)
 r90 = lambda k: lambda s: s[k] / s['minutes'] * 90
 
@@ -486,7 +488,7 @@ for u, s in TOT2.items():
                  round(s['minutes']), round(TOT[u]['minutes']), o, q['club_uid'], NATDB.get(q['nation_id'], ''), [rnd(s[k]) for k in RK],
                  [int(TOT[u]['starts'] + TOT[u]['subs']), int(TOT[u]['starts']), round(note(u), 2), int(f(q['left_foot'])), int(f(q['right_foot'])), q['birth_date'] or '', q['natural_positions'] or '',
                   q['accomplished_positions'] or '', q['contract_squad_status'] or '', (q['contract_start'] or '')[:10], (q['contract_end'] or '')[:10], LI.get(lg_, -1), int(TOT[u]['goals']), int(TOT[u]['assists']),
-                  (q['club_join_date'] or '')[:10], round(s['lev'])]])
+                  (q['club_join_date'] or '')[:10], round(s['lev'])], 0, [rnd(TOT[u].get(k, 0)) for k in RK], [rnd(S1[u].get(k, 0)) for k in RK] if DEUX else None])
     if mien: MOI[u] = (o, [None if x is None else round(x, M[g][i][2]) for i, x in enumerate(raw)])
 PER = 'sur deux saisons' if DEUX else 'cette saison'
 COR = ('Centiles ramenés au niveau de ton championnat : la correction est mesurée dans ta sauvegarde, sur %d joueurs qui ont changé de niveau entre les deux saisons, et bornée pour les championnats très éloignés du tien.' % NBMOUV if EFFET
@@ -1078,7 +1080,7 @@ for u in {UID} | {str(t[2]) for a_ in advx.values() for t in a_['t']} | {str(m['
 an = int(JOUR[:4]); y1 = an if JOUR[5:7] <= '06' else an + 1
 if not any(p[7] == str(y1) for p in pool): y1 = an
 D = {'cfg': {'club': NOM, 'uid': UID, 'jour': JOUR, 'comps': [[g, LIB[g][1], LIB[g][0]] for g in GR], 'y1': str(y1), 'y2': str(y1 + 1), 'pmin': POOLMIN, 'pmax': max(POOLMIN + 300, round(MX * 1.2 / 100) * 100),
-             'rmin': REFMIN, 'nviv': len(VIVIER), 'tac': TACTXT, 'per': PER, 'cor': COR, 'efx': EFX, 'maforce': round(MAFORCE), 'nmouv': NBMOUV, 'saison': (lambda d0: str(d0.year) if d0.month <= 4 else '%d-%02d' % (d0.year, (d0.year + 1) % 100))(jour(DEBUT) + dt.timedelta(days=30)), 'rk': RK, 'ligs': LIGINFO, 'lig': LI.get(LIGUE, -1), 'eur': EUR, 'form': dsn, 'slots': SLOTS, 'posj': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSJ.items() if u in G and P[u]['club_uid'] == UID},
+             'rmin': REFMIN, 'nviv': len(VIVIER), 'tac': TACTXT, 'per': PER, 'cor': COR, 'efx': EFX, 'maforce': round(MAFORCE), 'rminc': REFC, 'rminp': REFP if DEUX else None, 'nmouv': NBMOUV, 'saison': (lambda d0: str(d0.year) if d0.month <= 4 else '%d-%02d' % (d0.year, (d0.year + 1) % 100))(jour(DEBUT) + dt.timedelta(days=30)), 'rk': RK, 'ligs': LIGINFO, 'lig': LI.get(LIGUE, -1), 'eur': EUR, 'form': dsn, 'slots': SLOTS, 'posj': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSJ.items() if u in G and P[u]['club_uid'] == UID},
              'posr': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSR.items() if u in G and P[u]['club_uid'] == UID}, 'nrec': len(_dj)}, 'colE': colE, 'dsr': dsr,
      'all': [], 'pl': [], 'g': None, 'col': col, 'colx': colx, 'cor': ccor, 'teams': cteams, 'verdict': verdict, 'prog': None, 'nref': 0, 'k': [],
      'gk': {g: [GN[g], len(REFP[g]), [[m[0], m[2], m[3]] for m in M[g]]] for g in GN}, 'om': om, 'pool': pool, 'sq': sq, 'sqk': sqk, 'xy': xy, 'dsn': dsn, 'forme': forme, 'fm': fm,
