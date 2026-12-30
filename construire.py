@@ -318,16 +318,18 @@ def comb(u):
 TOT = {u: comb(u) for u in G}
 
 
+CLUBP = {}          # le club de la saison precedente : celui ou il a le plus joue
 def avant(u):          # la saison precedente du joueur
-    s = C.Counter(); l = 0
+    s = C.Counter(); l = 0; cl_ = C.Counter()
     for r in HS.get(u, []) if DEUX else []:
-        a = 50 / (100 - POSS1.get(r['club_uid'], 50))
+        a = 50 / (100 - POSS1.get(r['club_uid'], 50)); cl_[r['club_uid']] += f(r['minutes'])
         for x in K: s[x] += f(r[x])
         s['note'] += f(r.get('average_rating')) * f(r.get('rated_appearances')); s['notes'] += f(r.get('rated_appearances'))      # la note de match de la saison passee
         for x in ('interceptions', 'tackles_attempted'): s['p_' + x] += f(r[x]) * a
         l += niveau(r['club_uid']) * f(r['minutes'])
         if f(r['shots_on_target_faced']) > 0:
             for x in ('minutes', 'goals_allowed', 'expected_goals_prevented', 'shots_on_target_faced', 'clean_sheets', 'starts'): s['g_' + x] += f(r[x])
+    if cl_: CLUBP[u] = cl_.most_common(1)[0][0]
     s['lev'] = l / s['minutes'] if s['minutes'] else 0; return s
 
 
@@ -490,7 +492,7 @@ for u, s in TOT2.items():
                  [int(TOT[u]['starts'] + TOT[u]['subs']), int(TOT[u]['starts']), round(note(u), 2), int(f(q['left_foot'])), int(f(q['right_foot'])), q['birth_date'] or '', q['natural_positions'] or '',
                   q['accomplished_positions'] or '', q['contract_squad_status'] or '', (q['contract_start'] or '')[:10], (q['contract_end'] or '')[:10], LI.get(lg_, -1), int(TOT[u]['goals']), int(TOT[u]['assists']),
                   (q['club_join_date'] or '')[:10], round(s['lev'])], 0, [rnd(TOT[u].get(k, 0)) for k in RK], [rnd(S1[u].get(k, 0)) for k in RK] if DEUX else None,
-                 [round(S1[u]['note'] / S1[u]['notes'], 2) if S1[u]['notes'] else 0, int(S1[u]['notes']), round(note(u), 2), int(TOT[u]['notes'])]])
+                 [round(S1[u]['note'] / S1[u]['notes'], 2) if S1[u]['notes'] else 0, int(S1[u]['notes']), round(note(u), 2), int(TOT[u]['notes']), (clubs.get(CLUBP.get(u), {}).get('short_name') or '')]])
     if mien: MOI[u] = (o, [None if x is None else round(x, M[g][i][2]) for i, x in enumerate(raw)])
 PER = 'sur deux saisons' if DEUX else 'cette saison'
 COR = ('Centiles ramenés au niveau de ton championnat : la correction est mesurée dans ta sauvegarde, sur %d joueurs qui ont changé de niveau entre les deux saisons, et bornée pour les championnats très éloignés du tien.' % NBMOUV if EFFET
