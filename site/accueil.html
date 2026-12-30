@@ -130,6 +130,7 @@ code{background:#0d111a;border:1px solid var(--line);border-radius:6px;padding:1
     <details>
       <summary>Où est ma sauvegarde, et que devient-elle ?</summary>
       <p>Sur Mac, la sauvegarde est dans <code>Bibliothèque/Application Support/Sports Interactive/Football Manager 27/games</code>. Utilise un ordinateur : une partie est trop lourde pour un téléphone.</p>
+      <p>Il faut une partie en cours de saison, avec quelques journées de championnat déjà jouées : pendant l'intersaison ou avant la première journée, l'outil n'a encore aucun match à lire.</p>
       <p>Accès anticipé : l'outil est jeune et n'a été essayé que sur quelques parties. Si un chiffre te paraît faux ou si la lecture échoue, dis-le.</p>
       <p>Le fichier est lu dans ton navigateur : il n'est ni envoyé, ni copié, ni modifié. Quand tu sauvegardes dans le jeu, le tableau te propose de se mettre à jour. Les logos des clubs sont remplacés par des initiales.</p>
     </details>
@@ -196,6 +197,7 @@ const MOTEUR = `
 import {loadPyodide} from '${PYODIDE}pyodide.mjs';
 let py = null;
 const dis = (etape, pct) => postMessage({etape, pct});
+const memoire = () => { try { postMessage({ligne: 'Mémoire utilisée : ' + Math.round(py._module.HEAPU8.length / 1048576) + ' Mo'}) } catch (e) {} };
 onmessage = async ({data}) => {
   try {
     if (!py) {
@@ -218,9 +220,10 @@ onmessage = async ({data}) => {
       "    runpy.run_path('/app/construire.py', run_name='__main__')",
       "except SystemExit as e:",
       "    if e.code not in (None, 0): raise RuntimeError(str(e.code))"].join("\\n"));
+    memoire();
     try { await new Promise(ok => py.FS.syncfs(false, ok)) } catch (e) {}
     postMessage({html: py.FS.readFile('/app/tableau.html', {encoding: 'utf8'})});
-  } catch (e) { postMessage({erreur: String((e && e.message) || e)}) }
+  } catch (e) { memoire(); postMessage({erreur: String((e && e.message) || e)}) }
 };`;
 const $ = i => document.getElementById(i);
 // Mémoire du navigateur : le dernier tableau construit et, sur Chrome ou Edge, l'accès au fichier de sauvegarde pour le relire sans le rechercher.
@@ -251,7 +254,7 @@ function lancer(fichier, poignee) {
         if (/lecture :/.test(data.ligne)) { lectures++; avance('Lecture de la sauvegarde : ' + data.ligne.replace(/.*lecture :\s*/, '').split(' ')[0] + '…', Math.min(92, 12 + lectures * 2.6)) }
         else if (/^Vivier/.test(data.ligne)) avance('Calcul des centiles et des notes…', 80); else if (/^Collectif/.test(data.ligne)) avance('Construction des pages…', 94) }
       if (data.html) { page = data.html; BD.ecrire('page', {html: page, nom: nomFichier, quand: Date.now(), modif: modifFichier}); const s = Math.round((Date.now() - debut) / 1000); avance(`Ton tableau est prêt (${Math.floor(s / 60)} min ${s % 60} s)`, 100); $('fin').hidden = false; $('note').hidden = true; $('ouvrir').focus() }
-      if (data.erreur) { $('erreur').hidden = false; $('erreur').textContent = 'La lecture a échoué : ' + data.erreur.split('\n').slice(-2).join(' '); avance('Lecture interrompue', null); $('fin').hidden = false; $('ouvrir').hidden = true; $('garder').hidden = true }
+      if (data.erreur) { $('erreur').hidden = false; $('erreur').textContent = /MemoryError|out of memory/i.test(data.erreur) ? 'La lecture a échoué : mémoire insuffisante pour cette sauvegarde. Ferme les autres onglets et programmes, puis réessaie sur un ordinateur.' : 'La lecture a échoué : ' + data.erreur.split('\n').slice(-2).join(' ').replace('RuntimeError: ', ''); avance('Lecture interrompue', null); $('fin').hidden = false; $('ouvrir').hidden = true; $('garder').hidden = true }
     };
     ouvrier.onerror = e => { $('erreur').hidden = false; $('erreur').textContent = 'Le moteur n\'a pas pu démarrer dans ce navigateur : ' + (e.message || 'erreur inconnue') + '. Essaie Chrome ou Edge sur un ordinateur.'; $('fin').hidden = false; $('ouvrir').hidden = true; $('garder').hidden = true };
   }

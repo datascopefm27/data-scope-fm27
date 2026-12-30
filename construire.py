@@ -46,15 +46,66 @@ if INTEGRE:
     FM = None; COPIE = SRC          # lecture seule : aucune copie necessaire
     _SAVE = fmsave.open(SRC); _ANALYSE = _fc._build_parser()
 
-    def lire(table, *scope, colonnes=None, fmt='json'):
+    class _Flux:          # recoit le CSV ligne a ligne : seules les lignes utiles restent en memoire (une grosse table ne tient pas en entier dans un navigateur)
+        def __init__(self, garde): self.tete = None; self.rangs = []; self.garde = garde
+        def write(self, x):
+            v = next(csv.reader([x]), None)
+            if not v: return
+            if self.tete is None: self.tete = v; return
+            r = dict(zip(self.tete, v))
+            if self.garde is None or self.garde(r): self.rangs.append(r)
+
+    def lire(table, *scope, colonnes=None, fmt='json', garde=None):
         print('  lecture :', table, ' '.join(scope))
         try:
             a_ = _ANALYSE.parse_args(['export', SRC, table, *scope, '--format', fmt] + (['--columns', colonnes] if colonnes else []))
             t_ = _fc._EXPORT_TABLES[a_.table]; cols = _fc._selected_column_names(a_.columns, t_.record_type); _fc._check_scope_arguments(a_)
-            b_ = io.StringIO(); _fc._write_records(t_.rows(_SAVE, _fc._resolve_scope(_SAVE, a_)), t_.record_type, a_.format, cols, b_); b_.seek(0)
+            b_ = _Flux(garde) if fmt == 'csv' else io.StringIO()
+            _fc._write_records(t_.rows(_SAVE, _fc._resolve_scope(_SAVE, a_)), t_.record_type, a_.format, cols, b_)
         except SystemExit: raise
+        except MemoryError: sys.exit("Memoire insuffisante pour lire cette sauvegarde dans le navigateur (table %s). Ferme les autres onglets et reessaie sur un ordinateur." % table)
         except Exception as e: sys.exit('Lecture impossible : %s (%s)' % (table, e))
-        return json.load(b_) if fmt == 'json' else list(csv.DictReader(b_))
+        if fmt == 'csv': return b_.rangs
+        b_.seek(0); r_ = json.load(b_)
+        return [x for x in r_ if garde(x)] if garde else r_
+
+    def oublie(*cles):          # rend la memoire d'une table que plus rien ne relira
+        import gc
+        try:
+            for c_ in cles: _SAVE._context._cache.pop(c_, None)
+        except Exception: pass
+        gc.collect()
+
+    def a_la_source(table, utile, an=None):
+        """Ne garde, des la lecture, que les lignes utiles : fmsave construit sinon la table entiere en memoire (des millions de lignes d'historique
+        sur une partie longue), et un navigateur n'y survit pas. Le tri fin se fait ensuite sur le texte, comme avant : celui-ci ne fait que degrossir."""
+        try:
+            import importlib, fmsave._save as fs_
+            nb, mod, cl = {'stats': ('build_season_stats', 'season_stats', 'PlayerSeasonStats'), 'histo': ('build_history', 'season_history', 'PlayerSeasonHistory')}[table]
+            m_ = importlib.import_module('fmsave.readers.' + mod); vrai, R_ = getattr(fs_, nb), getattr(m_, cl); vu = [an]
+            M_, D_ = (m_._METADATA, m_.decode_season_line) if an is not None else (None, None)
+        except Exception: return
+
+        class Meta:          # l'annee de la ligne d'historique en cours : les autres saisons ne sont meme pas decodees
+            @staticmethod
+            def unpack_from(o, i):
+                v = M_.unpack_from(o, i); vu[0] = v[3]; return v
+
+        def fabrique(*x, **y):
+            if vu[0] != an: return None
+            r = R_(*x, **y)
+            try: return r if utile(r) else None
+            except Exception: return r
+
+        def construit(*x, **y):
+            setattr(m_, cl, fabrique)
+            if an is not None: m_._METADATA = Meta; m_.decode_season_line = lambda *z: D_(*z) if vu[0] == an else ()
+            try: rangs, bilan = vrai(*x, **y)
+            finally:
+                setattr(m_, cl, R_); setattr(fs_, nb, vrai)
+                if an is not None: m_._METADATA = M_; m_.decode_season_line = D_
+            return tuple(r for r in rangs if r is not None), bilan
+        setattr(fs_, nb, construit)
 
     if not _SAVE.info.game_date: sys.exit('La date du jeu est illisible dans cette sauvegarde.')
     JOUR = _SAVE.info.game_date.isoformat()[:10]
@@ -64,7 +115,10 @@ else:
     if not os.path.exists(COPIE) or os.path.getmtime(SRC) > os.path.getmtime(COPIE) or os.path.getsize(SRC) != os.path.getsize(COPIE):
         print('Copie de la sauvegarde...'); shutil.copy2(SRC, COPIE)
 
-    def lire(table, *scope, colonnes=None, fmt='json'):
+    def oublie(*cles): pass
+    def a_la_source(table, utile, an=None): pass
+
+    def lire(table, *scope, colonnes=None, fmt='json', garde=None):
         import zlib
         sortie = os.path.join(TRAVAIL, 'c-' + table + '-'.join(scope).replace('--', '-') + ('-%x' % zlib.crc32(colonnes.encode()) if colonnes else '') + '.' + fmt)
         if not (os.path.exists(sortie) and os.path.getmtime(sortie) >= os.path.getmtime(COPIE)):
@@ -72,8 +126,8 @@ else:
             r = subprocess.run([FM, 'export', COPIE, table, *scope, '--format', fmt, '-o', sortie] + (['--columns', colonnes] if colonnes else []),
                                capture_output=True, text=True, encoding='utf-8', errors='replace')
             if r.returncode: sys.exit('Lecture impossible : ' + table + '\n' + r.stderr[-500:])
-        if fmt == 'json': return json.load(open(sortie, encoding='utf-8-sig'))
-        return list(csv.DictReader(open(sortie, encoding='utf-8-sig')))
+        r_ = json.load(open(sortie, encoding='utf-8-sig')) if fmt == 'json' else csv.DictReader(open(sortie, encoding='utf-8-sig'))
+        return [x for x in r_ if garde is None or garde(x)]
 
     info = subprocess.run([FM, 'info', COPIE], capture_output=True, text=True, encoding='utf-8', errors='replace').stdout
     JOUR = re.search(r'In-game date\s+(\d{4}-\d\d-\d\d)', info).group(1)
@@ -141,7 +195,11 @@ club_ligue = {}
 for cid, u in sorted(ligues.items(), key=lambda x: len(x[1])):
     for x in u: club_ligue[x] = cid
 LIGUE = club_ligue.get(UID)
-if LIGUE is None: sys.exit("Ton club n'apparait dans aucun classement national de la sauvegarde : le tableau de bord ne peut pas etre construit.")
+if LIGUE is None:
+    # partie toute neuve : le club est bien dans un classement, mais personne n'a encore joue
+    neuve = any(str(r.get('club_uid')) == UID for t in tables for r in (t['rows'] if isinstance(t['rows'], list) else json.loads(t['rows'])))
+    sys.exit("Aucun match de championnat n'est encore joué dans cette partie : l'outil lit les stats de match. Joue quelques journées, sauvegarde, puis reviens." if neuve
+             else "Ton club n'apparait dans aucun classement national de la sauvegarde : le tableau de bord ne peut pas etre construit.")
 force = lambda cid: st.mean(f(clubs[u]['reputation']) for u in ligues[cid] if u in clubs)
 COUPES = {x['competition_id'] for x in lire('stages', '--all') if x.get('round') in ('quarter_final', 'semi_final', 'final')}
 DBID = {c['id']: c['database_id'] for c in lire('competitions', '--all')}
@@ -239,13 +297,19 @@ K = ('starts minutes goals expected_goals expected_assists shots_on_target passe
      'expected_goals_prevented shots_on_target_faced assists shots non_penalty_expected_goals open_play_key_passes possession_lost pressures_completed distance_km').split()
 SC = 'player_uid,player_name,kind,club_uid,team_slot,substitute_appearances,rated_appearances,average_rating,fouls_made,mistakes_leading_to_goal,' + ','.join(K)
 SS = C.defaultdict(lambda: C.defaultdict(list))
-for r in lire('player-season-stats', '--all', colonnes=SC, fmt='csv'):
-    if r['team_slot'] == '0' and r['kind'] in ('overall', 'league', 'cup', 'continental') and f(r['minutes']) > 0: SS[r['player_uid']][r['kind']].append(r)
+_genre = lambda r: str(getattr(r.kind, 'value', r.kind))
+a_la_source('stats', lambda r: r.team_slot == 0 and r.minutes > 0 and _genre(r) in ('overall', 'league', 'cup', 'continental'))
+for r in lire('player-season-stats', '--all', colonnes=SC, fmt='csv', garde=lambda r: r['team_slot'] == '0' and r['kind'] in ('overall', 'league', 'cup', 'continental') and f(r['minutes']) > 0):
+    SS[r['player_uid']][r['kind']].append(r)
+oublie('table:player_season_stats')
 det = lambda r: f(r['high_intensity_sprints']) > 0 or f(r['possession_won']) > 0
 # la saison precedente, quand la sauvegarde en garde le detail (ce n'est pas le cas d'une premiere saison : les stats d'avant le jeu sont sommaires)
 AN = (jour(DEBUT) + dt.timedelta(days=30)).year; HS = C.defaultdict(list)
-for r in lire('player-season-history', '--all', colonnes='player_uid,kind,season_year,club_uid,team_slot,rated_appearances,average_rating,' + ','.join(K), fmt='csv'):
-    if r['season_year'] == str(AN - 1) and r['team_slot'] == '0' and r['kind'] in ('league', 'cup', 'continental') and f(r['minutes']) > 0 and det(r): HS[r['player_uid']].append(r)
+a_la_source('histo', lambda r: r.team_slot == 0 and r.minutes > 0 and _genre(r) in ('league', 'cup', 'continental') and (r.high_intensity_sprints > 0 or r.possession_won > 0), an=AN - 1)
+for r in lire('player-season-history', '--all', colonnes='player_uid,kind,season_year,club_uid,team_slot,rated_appearances,average_rating,' + ','.join(K), fmt='csv',
+              garde=lambda r: r['season_year'] == str(AN - 1) and r['team_slot'] == '0' and r['kind'] in ('league', 'cup', 'continental') and f(r['minutes']) > 0 and det(r)):
+    HS[r['player_uid']].append(r)
+oublie('table:player_season_history')
 DEUX = sum(1 for u in HS if sum(f(x['minutes']) for x in HS[u]) >= 900) >= 500          # assez de joueurs avec une vraie saison precedente
 niveau = lambda cu: force(club_ligue[cu]) if cu in club_ligue else f(clubs.get(cu, {}).get('reputation'))
 Dt = C.defaultdict(lambda: [0, 0])
