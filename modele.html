@@ -524,6 +524,8 @@ const GRP = [['viv', `Les ${C.nviv} championnats jouables`, () => true]];
 if (C.lig >= 0) GRP.push(['lig', 'Mon championnat', p => p[18][11] === C.lig]);
 if (EUR.size >= 8) GRP.push(['eur', 'Ma coupe continentale', p => EUR.has(p[15])]);
 let grp = EUR.size >= 8 ? 'eur' : 'viv';
+// adresse directe : « ?g=lig&per=c » choisit le groupe de comparaison et la période à l'ouverture
+{ const q_ = new URLSearchParams(location.search), g_ = q_.get('g'), pe = q_.get('per'); if (g_ && (GRP.some(x => x[0] === g_) || (/^L\d+$/.test(g_) && C.ligs[+g_.slice(1)]))) grp = g_; if ((pe === 'c' || pe === 'p') && P[0] && P[0][21]) PERI = pe }
 const pred = k => k[0] === 'L' ? (i => p => p[18][11] === i)(+k.slice(1)) : GRP.find(g => g[0] === k)[2];
 let cache = {};
 // barème entre championnats : un groupe qui mêle plusieurs championnats compare des stats ramenées au niveau du tien.
@@ -703,7 +705,7 @@ function duel() {
     return `<section class="c fd-c"><div class="fd-h">${logo(p[15], 40)}<div><div class="fx-nom" data-j="${p[0]}" title="Ouvrir sa fiche" style="cursor:pointer">${esc(p[1])} <span class="fx-age">${drap(p[16])} ${p[3]} ans</span></div><div class="mut">${GNOM[p[10]]} · ${esc(p[2])} · ${ligNom(I[11])}</div></div>${chip(n, 1)}</div>
       <div class="fd-s"><input id="fd-q${lettre}" type="search" placeholder="Changer ce joueur" autocomplete="off"><div id="fd-r${lettre}" class="fd-res" hidden></div></div>
       <svg id="${id}" class="fx-pz"></svg>
-      <div class="fx-g2">${[['Taille', p[4] ? fmt(p[4] / 100, 2) + ' m' : '–'], ['Pied fort', pf], ['Valeur', eur(p[5])], ['Salaire / sem.', nf(Math.round(p[6] / 1000)) + ' k€'], ['Fin de contrat', I[10] ? I[10].slice(5, 7) + '/' + I[10].slice(0, 4) : '–'], ['Minutes', nf(MIN(p))], ['Buts cette saison', I[12]], ['Passes D', I[13]]].map(k => `<div class="fx-r"><span>${k[0]}</span><b>${k[1]}</b></div>`).join('')}</div></section>` };
+      <div class="fx-g2">${[['Taille', p[4] ? fmt(p[4] / 100, 2) + ' m' : '–'], ['Pied fort', pf], ['Valeur actuelle', eur(p[5])], ['Salaire / sem.', nf(Math.round(p[6] / 1000)) + ' k€'], ['Fin de contrat', I[10] ? I[10].slice(5, 7) + '/' + I[10].slice(0, 4) : '–'], ['Minutes', nf(MIN(p))], [PERI === 'c' || !p[20] ? 'Buts cette saison' : PERI === 'p' ? 'Buts ' + SAISP : 'Buts, deux saisons', PERI === 'c' || !p[20] ? I[12] : BRUT(p)[2]], ['Passes D', PERI === 'c' || !p[20] ? I[13] : BRUT(p)[3]]].map(k => `<div class="fx-r"><span>${k[0]}</span><b>${k[1]}</b></div>`).join('')}</div></section>` };
   const lig = k => { const a = S[k].f(A), b = S[k].f(B), ca = cen(A, k, oA), cb = cen(B, k, oB), mieux = a === null || b === null || a === b ? 0 : (S[k].inv ? a < b : a > b) ? 1 : 2, v = x => x === null ? '–' : fmt(x, S[k].d) + S[k].u;
     return `<tr><td>${chip(ca)}</td><td class="${mieux === 1 ? 'fd-w' : ''}">${v(a)}</td><td>${S[k].l}</td><td class="${mieux === 2 ? 'fd-w' : ''}">${v(b)}</td><td>${chip(cb)}</td></tr>` };
   F.innerHTML = `<div class="fd-t"><button class="mx-rz" data-l="1">‹ Liste</button><b>Comparaison de deux joueurs</b><button class="mx-rz" data-cduel="1">Carte à partager</button><span class="mut">${same ? 'Même poste : les mêmes stats, face au même groupe.' : 'Postes différents : chaque centile est calculé au poste du joueur.'}</span><i class="fx-sp"></i>${selGrp('fd-g')}</div>
