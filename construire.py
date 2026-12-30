@@ -46,21 +46,38 @@ if INTEGRE:
     FM = None; COPIE = SRC          # lecture seule : aucune copie necessaire
     _SAVE = fmsave.open(SRC); _ANALYSE = _fc._build_parser()
 
+    class _Rang:          # une ligne de stats : se lit comme un dictionnaire (r['x'], r.get('x')) mais pese cinq fois moins, et il y en a des centaines de milliers
+        __slots__ = ('v',)
+        i = {}
+        def __init__(self, v): self.v = v
+        def __getitem__(self, k): return self.v[self.i[k]]
+        def get(self, k, d=None):
+            j = self.i.get(k); return d if j is None else self.v[j]
+        def __contains__(self, k): return k in self.i
+        def keys(self): return self.i.keys()
+        def items(self): return zip(self.i, self.v)
+
     class _Flux:          # recoit le CSV ligne a ligne : seules les lignes utiles restent en memoire (une grosse table ne tient pas en entier dans un navigateur)
-        def __init__(self, garde): self.tete = None; self.rangs = []; self.garde = garde
+        def __init__(self, garde, leger=False): self.tete = None; self.rangs = []; self.garde = garde; self.leger = leger
         def write(self, x):
             v = next(csv.reader([x]), None)
             if not v: return
-            if self.tete is None: self.tete = v; return
+            if self.tete is None:
+                self.tete = v; self.rang = type('_R', (_Rang,), {'__slots__': (), 'i': {k: j for j, k in enumerate(v)}}); return
+            if self.leger:
+                if len(v) != len(self.tete): raise ValueError('ligne de %d champs pour %d colonnes' % (len(v), len(self.tete)))
+                r = self.rang(v)
+                if self.garde is None or self.garde(r): r.v = tuple(map(sys.intern, v)); self.rangs.append(r)
+                return
             r = dict(zip(self.tete, v))
             if self.garde is None or self.garde(r): self.rangs.append(r)
 
-    def lire(table, *scope, colonnes=None, fmt='json', garde=None):
+    def lire(table, *scope, colonnes=None, fmt='json', garde=None, leger=False):
         print('  lecture :', table, ' '.join(scope))
         try:
             a_ = _ANALYSE.parse_args(['export', SRC, table, *scope, '--format', fmt] + (['--columns', colonnes] if colonnes else []))
             t_ = _fc._EXPORT_TABLES[a_.table]; cols = _fc._selected_column_names(a_.columns, t_.record_type); _fc._check_scope_arguments(a_)
-            b_ = _Flux(garde) if fmt == 'csv' else io.StringIO()
+            b_ = _Flux(garde, leger) if fmt == 'csv' else io.StringIO()
             _fc._write_records(t_.rows(_SAVE, _fc._resolve_scope(_SAVE, a_)), t_.record_type, a_.format, cols, b_)
         except SystemExit: raise
         except MemoryError: sys.exit("Memoire insuffisante pour lire cette sauvegarde dans le navigateur (table %s). Ferme les autres onglets et reessaie sur un ordinateur." % table)
@@ -118,7 +135,7 @@ else:
     def oublie(*cles): pass
     def a_la_source(table, utile, an=None): pass
 
-    def lire(table, *scope, colonnes=None, fmt='json', garde=None):
+    def lire(table, *scope, colonnes=None, fmt='json', garde=None, leger=False):
         import zlib
         sortie = os.path.join(TRAVAIL, 'c-' + table + '-'.join(scope).replace('--', '-') + ('-%x' % zlib.crc32(colonnes.encode()) if colonnes else '') + '.' + fmt)
         if not (os.path.exists(sortie) and os.path.getmtime(sortie) >= os.path.getmtime(COPIE)):
@@ -287,6 +304,10 @@ GROUPE = {c: 'L' if c == LIGUE else 'E' if continentale(c) else 'C' for c in MES
 LIB = {'L': ('Championnat', 'CHP'), 'C': ('Coupes nationales', 'COUPE'), 'E': ('Coupe continentale', 'CONT')}
 GR = [g for g in 'LCE' if g in GROUPE.values()]
 print(f'Club : {NOM} | date du jeu : {JOUR} | saison depuis le {DEBUT} | competitions : {GROUPE}')
+# deux lectures faites des maintenant : chacune rouvre une grosse section de la sauvegarde, autant que ce soit avant que les tables de joueurs n'occupent la memoire
+try: TT0 = lire('tactics', '--managed-club')
+except SystemExit: TT0 = None
+MESJ = lire('players', '--managed-club', fmt='csv')
 
 # ====================================================================== 2. joueurs et stats de la saison
 PC = 'uid,name,age,height_cm,nation_id,club_uid,club_short_name,natural_positions,accomplished_positions,transfer_value,transfer_value_state,contract_wage,contract_end,on_loan,loan_parent_club_name,contract_clauses,left_foot,right_foot,birth_date,contract_squad_status,contract_start,club_join_date'
@@ -298,14 +319,14 @@ SC = 'player_uid,player_name,kind,club_uid,team_slot,substitute_appearances,rate
 SS = C.defaultdict(lambda: C.defaultdict(list))
 _genre = lambda r: str(getattr(r.kind, 'value', r.kind))
 a_la_source('stats', lambda r: r.team_slot == 0 and r.minutes > 0 and _genre(r) in ('overall', 'league', 'cup', 'continental'))
-for r in lire('player-season-stats', '--all', colonnes=SC, fmt='csv', garde=lambda r: r['team_slot'] == '0' and r['kind'] in ('overall', 'league', 'cup', 'continental') and f(r['minutes']) > 0):
+for r in lire('player-season-stats', '--all', colonnes=SC, fmt='csv', leger=True, garde=lambda r: r['team_slot'] == '0' and r['kind'] in ('overall', 'league', 'cup', 'continental') and f(r['minutes']) > 0):
     SS[r['player_uid']][r['kind']].append(r)
 oublie('table:player_season_stats')
 det = lambda r: f(r['high_intensity_sprints']) > 0 or f(r['possession_won']) > 0
 # la saison precedente, quand la sauvegarde en garde le detail (ce n'est pas le cas d'une premiere saison : les stats d'avant le jeu sont sommaires)
 AN = (jour(DEBUT) + dt.timedelta(days=30)).year; HS = C.defaultdict(list)
 a_la_source('histo', lambda r: r.team_slot == 0 and r.minutes > 0 and _genre(r) in ('league', 'cup', 'continental') and (r.high_intensity_sprints > 0 or r.possession_won > 0), an=AN - 1)
-for r in lire('player-season-history', '--all', colonnes='player_uid,kind,season_year,club_uid,team_slot,rated_appearances,average_rating,' + ','.join(K), fmt='csv',
+for r in lire('player-season-history', '--all', colonnes='player_uid,kind,season_year,club_uid,team_slot,rated_appearances,average_rating,' + ','.join(K), fmt='csv', leger=True,
               garde=lambda r: r['season_year'] == str(AN - 1) and r['team_slot'] == '0' and r['kind'] in ('league', 'cup', 'continental') and f(r['minutes']) > 0 and det(r)):
     HS[r['player_uid']].append(r)
 oublie('table:player_season_history')
@@ -637,7 +658,7 @@ AT = [('Technique', [('Centres', 'crossing'), ('Contrôle', 'first_touch'), ('Dr
 ATG = [('Gardien', [('Prises de balle', 'handling'), ('Réflexes', 'reflexes'), ('Un contre un', 'one_on_ones'), ('Jeu aérien', 'aerial_reach'), ('Sorties aériennes', 'command_of_area'), ('Sorties au pied', 'rushing_out'),
                     ('Communication', 'communication'), ('Dégagements', 'kicking'), ('Relances à la main', 'throwing'), ('Contrôle', 'first_touch'), ('Passes', 'passing')])] + AT[1:]
 forme, fm = [], {}
-for q in lire('players', '--managed-club', fmt='csv'):
+for q in MESJ:
     u = q['uid']
     if u not in court: continue
     mo = int(f(q['raw_morale']))
@@ -967,7 +988,8 @@ DEMANDE = [('Ball-Playing', ['Précision passes', 'Passes progressives', 'Passes
 tac, dsr, tacn = None, {}, {}
 SLOTS = []
 try:
-    TT = lire('tactics', '--managed-club'); tac = next((x for x in TT if x.get('index') == 0), TT[0] if TT else None)
+    if TT0 is None: raise SystemExit
+    TT = TT0; tac = next((x for x in TT if x.get('index') == 0), TT[0] if TT else None)
 except SystemExit: tac = None
 if tac:
     par = C.defaultdict(list)
