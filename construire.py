@@ -196,10 +196,9 @@ for cid, u in sorted(ligues.items(), key=lambda x: len(x[1])):
     for x in u: club_ligue[x] = cid
 LIGUE = club_ligue.get(UID)
 if LIGUE is None:
-    # partie toute neuve : le club est bien dans un classement, mais personne n'a encore joue
-    neuve = any(str(r.get('club_uid')) == UID for t in tables for r in (t['rows'] if isinstance(t['rows'], list) else json.loads(t['rows'])))
-    sys.exit("Aucun match de championnat n'est encore joué dans cette partie : l'outil lit les stats de match. Joue quelques journées, sauvegarde, puis reviens." if neuve
-             else "Ton club n'apparait dans aucun classement national de la sauvegarde : le tableau de bord ne peut pas etre construit.")
+    # intersaison, ou avant la premiere journee : le classement de la nouvelle saison est vide (ou pas encore cree), il n'y a aucun match a lire
+    sys.exit("Ton championnat n'a encore aucun match joué cette saison (intersaison ou avant la 1re journée). L'outil lit les matchs de la saison en cours : "
+             "joue quelques journées de championnat, sauvegarde, puis reviens. Tu peux aussi déposer une sauvegarde plus ancienne, faite en cours de saison.")
 force = lambda cid: st.mean(f(clubs[u]['reputation']) for u in ligues[cid] if u in clubs)
 COUPES = {x['competition_id'] for x in lire('stages', '--all') if x.get('round') in ('quarter_final', 'semi_final', 'final')}
 DBID = {c['id']: c['database_id'] for c in lire('competitions', '--all')}
