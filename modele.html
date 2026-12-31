@@ -464,13 +464,16 @@ const hash=()=>{const h=location.hash.slice(1);show(V.some(v=>v[0]===h)?h:'colle
    ramenées au niveau de ton championnat, avec l'effet mesuré dans la sauvegarde sur les joueurs qui ont changé de niveau. */
 {
 const P = D.pool, C = D.cfg, ri = Object.fromEntries(C.rk.map((k, i) => [k, i])), fold = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-// période des stats : les deux saisons de la sauvegarde ('2'), la saison en cours ('c') ou la précédente ('p')
+// période des stats : '2' les deux dernières saisons, 'c' la saison en cours, 'p' la précédente, 'aAAAA' une saison plus ancienne, 'T' toutes les saisons gardées.
+// Une saison ancienne compte les matchs du joueur où qu'il ait joué cette année-là ; il est comparé aux joueurs du groupe sur cette même saison.
 let PERI = '2';
-const R = p => (PERI === 'c' && p[20]) || (PERI === 'p' && p[21]) || p[17], MIN = p => R(p)[0];
+const ANS = C.ans || [], Z0 = C.rk.map(() => 0), anY = () => +PERI.slice(1), anE = p => (p[23] || []).find(x => x[0] === anY()), anL = () => (ANS.find(a => a[0] === anY()) || [0, PERI.slice(1)])[1], NSAIS = ANS.length + 2;
+const tout = p => p._T || (p._T = (p[23] || []).reduce((a, x) => a.map((v, i) => v + x[4][i]), p[17]));
+const R = p => PERI === 'c' ? p[20] || p[17] : PERI === 'p' ? p[21] || p[17] : PERI === 'T' ? tout(p) : PERI[0] === 'a' ? (anE(p) || [0, '', 0, 0, Z0])[4] : p[17], MIN = p => R(p)[0];
 const BRUT = p => R(p);          // même chose sous un nom que les fonctions ne réutilisent pas
-const RMIN = () => PERI === 'c' ? C.rminc || C.rmin : PERI === 'p' ? C.rminp || C.rmin : C.rmin;
+const RMIN = () => PERI === 'c' ? C.rminc || C.rmin : PERI === 'p' ? C.rminp || C.rmin : PERI[0] === 'a' ? (ANS.find(a => a[0] === anY()) || [])[2] || C.rmin : C.rmin;
 const SAISP = (s => !s ? '' : /-/.test(s) ? (+s.slice(0, 4) - 1) + '-' + s.slice(2, 4) : String(+s - 1))(C.saison || '');
-const PER = () => PERI === 'c' ? 'sur la saison ' + (C.saison || 'en cours') : PERI === 'p' ? 'sur la saison ' + SAISP : C.per;
+const PER = () => PERI === 'c' ? 'sur la saison ' + (C.saison || 'en cours') : PERI === 'p' ? 'sur la saison ' + SAISP : PERI[0] === 'a' ? 'sur la saison ' + anL() : PERI === 'T' ? `sur ${NSAIS} saisons` : C.per;
 const p90 = (l, k, d, inv) => ({l, d, u: '', inv, f: p => R(p)[0] > 0 ? R(p)[ri[k]] / R(p)[0] * 90 : null});
 const rat = (l, a, b, m) => ({l, d: 0, u: ' %', f: p => R(p)[ri[b]] >= m ? 100 * R(p)[ri[a]] / R(p)[ri[b]] : null});
 const S = {
@@ -483,7 +486,10 @@ const S = {
   tg: rat('Tacles gagnés', 'tackles_completed', 'tackles_attempted', 12), it: p90('Interceptions', 'interceptions', 2), dg: p90('Dégagements', 'clearances', 2), co: p90('Contres', 'blocks', 2),
   ag: p90('Duels aériens gagnés', 'headers_won', 2), ar: rat('Réussite aérienne', 'headers_won', 'aerial_challenges_attempted', 12),
   sp: p90('Courses intenses', 'high_intensity_sprints', 1), km: p90('Distance (km)', 'distance_km', 1),
-  nm: {l: 'Note moyenne', d: 2, u: '', f: p => { const q = p[22]; if (PERI === 'p') return q && q[1] >= 3 && q[0] > 0 ? q[0] : null; if (PERI === '2' && q && q[1] >= 3 && q[3] >= 1 && q[0] > 0 && q[2] > 0) return (q[0] * q[1] + q[2] * q[3]) / (q[1] + q[3]); return p[18][0] >= 3 && p[18][2] > 0 ? p[18][2] : null }},
+  nm: {l: 'Note moyenne', d: 2, u: '', f: p => { const q = p[22];
+    if (PERI[0] === 'a') { const e = anE(p); return e && e[3] >= 3 && e[2] > 0 ? e[2] : null }
+    if (PERI === 'T') { let a = 0, b = 0; [[q && q[0], q && q[1]], [q ? q[2] : p[18][2], q ? q[3] : p[18][0]], ...(p[23] || []).map(e => [e[2], e[3]])].forEach(([v, n]) => { if (v > 0 && n >= 1) { a += v * n; b += n } }); return b >= 3 ? a / b : null }
+    if (PERI === 'p') return q && q[1] >= 3 && q[0] > 0 ? q[0] : null; if (PERI === '2' && q && q[1] >= 3 && q[3] >= 1 && q[0] > 0 && q[2] > 0) return (q[0] * q[1] + q[2] * q[3]) / (q[1] + q[3]); return p[18][0] >= 3 && p[18][2] > 0 ? p[18][2] : null }},
   ge: {l: 'Buts évités', d: 2, u: '', f: p => R(p)[ri.g_minutes] >= 270 ? R(p)[ri.g_expected_goals_prevented] / R(p)[ri.g_minutes] * 90 : null},
   gs: {l: 'Arrêts', d: 0, u: ' %', f: p => R(p)[ri.g_shots_on_target_faced] >= 10 ? 100 * (1 - R(p)[ri.g_goals_allowed] / R(p)[ri.g_shots_on_target_faced]) : null},
   gi: {l: 'Matchs sans but encaissé', d: 0, u: ' %', f: p => R(p)[ri.g_starts] >= 3 ? 100 * R(p)[ri.g_clean_sheets] / R(p)[ri.g_starts] : null},
@@ -527,7 +533,7 @@ const EURV = new Set(P.filter(p => EUR.has(p[15])).map(p => p[15])).size >= 8;
 if (EURV) GRP.push(['eur', 'Ma coupe continentale', p => EUR.has(p[15])]);
 let grp = EURV ? 'eur' : 'viv';
 // adresse directe : « ?g=lig&per=c » choisit le groupe de comparaison et la période à l'ouverture
-{ const q_ = new URLSearchParams(location.search), g_ = q_.get('g'), pe = q_.get('per'); if (g_ && (GRP.some(x => x[0] === g_) || (/^L\d+$/.test(g_) && C.ligs[+g_.slice(1)]))) grp = g_; if ((pe === 'c' || pe === 'p') && P[0] && P[0][21]) PERI = pe }
+{ const q_ = new URLSearchParams(location.search), g_ = q_.get('g'), pe = q_.get('per'); if (g_ && (GRP.some(x => x[0] === g_) || (/^L\d+$/.test(g_) && C.ligs[+g_.slice(1)]))) grp = g_; if (P[0] && P[0][21] && (pe === 'c' || pe === 'p' || (pe === 'T' && ANS.length) || (/^a\d{4}$/.test(pe || '') && ANS.some(a => a[0] === +pe.slice(1))))) PERI = pe }
 const pred = k => k[0] === 'L' ? (i => p => p[18][11] === i)(+k.slice(1)) : GRP.find(g => g[0] === k)[2];
 let cache = {};
 // barème entre championnats : un groupe qui mêle plusieurs championnats compare des stats ramenées au niveau du tien.
@@ -536,7 +542,7 @@ const EFX = C.efx || {}, MF = C.maforce || 0, mele = k => k === 'viv' || k === '
 const ramene = (p, s, g) => { const x = S[s].f(p), e = (EFX[g] || {})[s]; if (!e || x === null || x === 0 || p[18][15] == null) return x; return x + e * Math.max(-1000, Math.min(1000, MF - p[18][15])) / 1000 };
 const ref = (k, g) => {                       // joueurs de référence du groupe, au même poste, avec assez de minutes
   const id = k + '|' + g; if (cache[id]) return cache[id];
-  const f = pred(k), L = P.filter(p => p[10] === g && MIN(p) >= RMIN() && f(p)), so = {}, aj = mele(k) && !!EFX[g];
+  const f = pred(k), L = P.filter(p => p[10] === g && MIN(p) >= RMIN() && f(p)), so = {}, aj = mele(k) && !!EFX[g] && (PERI === '2' || PERI === 'c' || PERI === 'p');
   for (const s in S) so[s] = L.map(aj ? p => ramene(p, s, g) : S[s].f).filter(v => v !== null).sort((a, b) => a - b);
   const o = cache[id] = {n: L.length, so, L, aj, g}; o.moy = L.map(p => moy(p, o)).filter(v => v !== null).sort((a, b) => a - b); return o;
 };
@@ -566,7 +572,7 @@ function prix(p) {
   if (v.length < 5) return {n: v.length}; const med = v.length % 2 ? v[v.length >> 1] : (v[v.length / 2 - 1] + v[v.length / 2]) / 2; return {n: v.length, med, ec: Math.round(100 * (p[5] - med) / med)};
 }
 const ecart = x => !x || x.med === undefined ? '–' : (x.ec > 0 ? '+' : x.ec < 0 ? '−' : '') + Math.abs(x.ec) + ' %';
-const selGrp = id => `<label class="fx-l">Comparé à <select id="${id}">${GRP.map(g => `<option value="${g[0]}"${g[0] === grp ? ' selected' : ''}>${g[1]}</option>`).join('')}<optgroup label="Un seul championnat">${C.ligs.map((l, i) => `<option value="L${i}"${'L' + i === grp ? ' selected' : ''}>${l[4]}</option>`).join('')}</optgroup></select></label>${P[0] && P[0][21] ? `<label class="fx-l">Période <select class="sel-per">${[['2', 'Les deux saisons'], ['c', 'Saison ' + (C.saison || 'en cours')], ['p', 'Saison ' + SAISP]].map(o => `<option value="${o[0]}"${o[0] === PERI ? ' selected' : ''}>${o[1]}</option>`).join('')}</select></label>` : ''}`;
+const selGrp = id => `<label class="fx-l">Comparé à <select id="${id}">${GRP.map(g => `<option value="${g[0]}"${g[0] === grp ? ' selected' : ''}>${g[1]}</option>`).join('')}<optgroup label="Un seul championnat">${C.ligs.map((l, i) => `<option value="L${i}"${'L' + i === grp ? ' selected' : ''}>${l[4]}</option>`).join('')}</optgroup></select></label>${P[0] && P[0][21] ? `<label class="fx-l">Période <select class="sel-per">${[['2', ANS.length ? 'Les deux dernières saisons' : 'Les deux saisons'], ...(ANS.length ? [['T', `Toutes les saisons (${NSAIS})`]] : []), ['c', 'Saison ' + (C.saison || 'en cours')], ['p', 'Saison ' + SAISP], ...ANS.map(a => ['a' + a[0], 'Saison ' + a[1]])].map(o => `<option value="${o[0]}"${o[0] === PERI ? ' selected' : ''}>${o[1]}</option>`).join('')}</select></label>` : ''}`;
 document.addEventListener('change', e => { if (e.target.classList && e.target.classList.contains('sel-per')) { PERI = e.target.value; cache = {}; noteAll = {}; if (NV[view]) NV[view]() } });
 
 // ---------------------------------------------------------------- fiche joueur
@@ -710,7 +716,7 @@ function duel() {
     return `<section class="c fd-c"><div class="fd-h">${logo(p[15], 40)}<div><div class="fx-nom" data-j="${p[0]}" title="Ouvrir sa fiche" style="cursor:pointer">${esc(p[1])} <span class="fx-age">${drap(p[16])} ${p[3]} ans</span></div><div class="mut">${GNOM[p[10]]} · ${esc(p[2])} · ${ligNom(I[11])}</div></div>${chip(n, 1)}</div>
       <div class="fd-s"><input id="fd-q${lettre}" type="search" placeholder="Changer ce joueur" autocomplete="off"><div id="fd-r${lettre}" class="fd-res" hidden></div></div>
       <svg id="${id}" class="fx-pz"></svg>
-      <div class="fx-g2">${[['Taille', p[4] ? fmt(p[4] / 100, 2) + ' m' : '–'], ['Pied fort', pf], ['Valeur actuelle', eur(p[5])], ['Salaire / sem.', nf(Math.round(p[6] / 1000)) + ' k€'], ['Fin de contrat', I[10] ? I[10].slice(5, 7) + '/' + I[10].slice(0, 4) : '–'], ['Minutes', nf(MIN(p))], [PERI === 'c' || !p[20] ? 'Buts cette saison' : PERI === 'p' ? 'Buts ' + SAISP : 'Buts, deux saisons', PERI === 'c' || !p[20] ? I[12] : BRUT(p)[2]], ['Passes D', PERI === 'c' || !p[20] ? I[13] : BRUT(p)[3]]].map(k => `<div class="fx-r"><span>${k[0]}</span><b>${k[1]}</b></div>`).join('')}</div></section>` };
+      <div class="fx-g2">${[['Taille', p[4] ? fmt(p[4] / 100, 2) + ' m' : '–'], ['Pied fort', pf], ['Valeur actuelle', eur(p[5])], ['Salaire / sem.', nf(Math.round(p[6] / 1000)) + ' k€'], ['Fin de contrat', I[10] ? I[10].slice(5, 7) + '/' + I[10].slice(0, 4) : '–'], ['Minutes', nf(MIN(p))], [PERI === 'c' || !p[20] ? 'Buts cette saison' : PERI === 'p' ? 'Buts ' + SAISP : PERI[0] === 'a' ? 'Buts ' + anL() : PERI === 'T' ? `Buts, ${NSAIS} saisons` : 'Buts, deux saisons', PERI === 'c' || !p[20] ? I[12] : BRUT(p)[2]], ['Passes D', PERI === 'c' || !p[20] ? I[13] : BRUT(p)[3]]].map(k => `<div class="fx-r"><span>${k[0]}</span><b>${k[1]}</b></div>`).join('')}</div></section>` };
   const lig = k => { const a = S[k].f(A), b = S[k].f(B), ca = cen(A, k, oA), cb = cen(B, k, oB), mieux = a === null || b === null || a === b ? 0 : (S[k].inv ? a < b : a > b) ? 1 : 2, v = x => x === null ? '–' : fmt(x, S[k].d) + S[k].u;
     return `<tr><td>${chip(ca)}</td><td class="${mieux === 1 ? 'fd-w' : ''}">${v(a)}</td><td>${S[k].l}</td><td class="${mieux === 2 ? 'fd-w' : ''}">${v(b)}</td><td>${chip(cb)}</td></tr>` };
   F.innerHTML = `<div class="fd-t"><button class="mx-rz" data-l="1">‹ Liste</button><b>Comparaison de deux joueurs</b><button class="mx-rz" data-cduel="1">Carte à partager</button><span class="mut">${same ? 'Même poste : les mêmes stats, face au même groupe.' : 'Postes différents : chaque centile est calculé au poste du joueur.'}</span><i class="fx-sp"></i>${selGrp('fd-g')}</div>
@@ -744,17 +750,17 @@ function fiche() {
   const pf = I[3] >= I[4] ? ['Gauche', I[3], 'droit', I[4]] : ['Droit', I[4], 'gauche', I[3]];
   const kpi = [['Âge', p[3] + ' ans', I[5] ? 'né le ' + dj(I[5]) : ''], ['Taille', p[4] ? fmt(p[4] / 100, 2) + ' m' : 'inconnue', pt === null ? '' : `plus grand que ${pt} % des joueurs du poste`],
     PERI === 'c' || !p[20] ? ['Temps de jeu', nf(p[13]) + ' min', `${I[0]} matchs cette saison, dont ${I[1]} comme titulaire`]
-      : ['Temps de jeu', nf(MIN(p)) + ' min', `${PER()} : ${BRUT(p)[1]} titularisation${BRUT(p)[1] > 1 ? 's' : ''}${PERI === 'p' && p[22] && p[22][4] ? ', à ' + p[22][4] : PERI === '2' && p[22] && p[22][4] && p[22][4] !== p[2] ? ', dont une partie à ' + p[22][4] : ''}`],
+      : ['Temps de jeu', nf(MIN(p)) + ' min', `${PER()} : ${BRUT(p)[1]} titularisation${BRUT(p)[1] > 1 ? 's' : ''}${PERI === 'p' && p[22] && p[22][4] ? ', à ' + p[22][4] : PERI[0] === 'a' && anE(p) && anE(p)[1] ? ', à ' + anE(p)[1] : PERI === '2' && p[22] && p[22][4] && p[22][4] !== p[2] ? ', dont une partie à ' + p[22][4] : ''}`],
     ['Valeur dans le jeu', eur(p[5]), px && px.med !== undefined ? `${px.n} joueurs semblables : médiane ${eur(px.med)}, écart ${ecart(px)}` : 'trop peu de joueurs semblables pour comparer'],
     ['Salaire', nf(p[6]) + ' €', 'par semaine'], ['Fin de contrat', dj(I[10]), m === null ? '' : m <= 0 ? 'terminé' : m < 12 ? `dans ${m} mois` : `dans ${Math.round(m / 12)} an${m >= 18 ? 's' : ''}`],
-    (() => { const b = PERI === 'c' || !p[20] ? I[12] : BRUT(p)[2], d = PERI === 'c' || !p[20] ? I[13] : BRUT(p)[3], nm = S.nm.f(p); return [PERI === 'c' || !p[20] ? 'Bilan de la saison' : PERI === 'p' ? 'Bilan de la saison ' + SAISP : 'Bilan sur deux saisons', `${b} but${b > 1 ? 's' : ''}, ${d} passe${d > 1 ? 's' : ''} D`, nm ? 'note moyenne ' + fmt(nm, 2) : 'note moyenne : donnée absente'] })()];
+    (() => { const b = PERI === 'c' || !p[20] ? I[12] : BRUT(p)[2], d = PERI === 'c' || !p[20] ? I[13] : BRUT(p)[3], nm = S.nm.f(p); return [PERI === 'c' || !p[20] ? 'Bilan de la saison' : PERI === 'p' ? 'Bilan de la saison ' + SAISP : PERI[0] === 'a' ? 'Bilan de la saison ' + anL() : PERI === 'T' ? `Bilan sur ${NSAIS} saisons` : 'Bilan sur deux saisons', `${b} but${b > 1 ? 's' : ''}, ${d} passe${d > 1 ? 's' : ''} D`, nm ? 'note moyenne ' + fmt(nm, 2) : 'note moyenne : donnée absente'] })()];
   let corps = '';
   if (onglet === 'res') {
     const tri = R.map((s, i) => [S[s].l, cs[i]]).filter(x => x[1] !== null).sort((a, b) => b[1] - a[1]), forts = tri.filter(x => x[1] >= 75).slice(0, 4), faibles = tri.filter(x => x[1] <= 30).reverse().slice(0, 3);
     const lst = a => a.length ? a.map(x => `<div class="fx-r"><span>${x[0]}</span>${chip(x[1])}</div>`).join('') : '<p class="mut">Aucun.</p>';
     const ail = [...new Set([I[11], C.lig, 0, 1, 2, 3, 4, 5].filter(i => i >= 0 && i < C.ligs.length))].slice(0, 6).map(i => { const v = note(p, 'L' + i); return `<div class="fx-r"><span>${drap(C.ligs[i][0])} ${ligNom(i)}${i === I[11] ? ' <b>(le sien)</b>' : i === C.lig ? ' <b>(le tien)</b>' : ''}</span>${chip(v)}</div>` }).join('');
     corps = `<div class="fx-3"><section class="c"><h2>Repères</h2><div class="fx-k">${kpi.map(k => `<div><span class="mut">${k[0]}</span><b>${k[1]}</b><small class="mut">${k[2]}</small></div>`).join('')}</div>${pieds(I[3], I[4])}</section>
-      <section class="c"><h2>Ses chiffres comme ${GNOM[g]}</h2><p class="mut">Centiles ${PER()}, face à ${o.n} joueurs du poste (${gnom(grp).toLowerCase()}) : 80 veut dire meilleur que 80 % d'entre eux.${o.aj ? ' Stats ramenées au niveau de ton championnat.' : ''}</p><svg id="fx-pz" class="fx-pz"></svg></section>
+      <section class="c"><h2>Ses chiffres comme ${GNOM[g]}</h2><p class="mut">Centiles ${PER()}, face à ${o.n} joueurs du poste (${gnom(grp).toLowerCase()}) : 80 veut dire meilleur que 80 % d'entre eux.${o.aj ? ' Stats ramenées au niveau de ton championnat.' : ''}${o.n < 15 ? ' Peu de joueurs de référence sur cette période : centiles fragiles.' : ''}</p><svg id="fx-pz" class="fx-pz"></svg></section>
       <section class="c"><h2>Points forts</h2>${lst(forts)}<h2>Points faibles</h2>${lst(faibles)}<h2>Sa note face à chaque championnat</h2><div class="fx-g2">${ail}</div><p class="mut">Ses chiffres bruts, classés parmi les seuls joueurs du poste de chaque championnat : ce n'est pas une prédiction de ce qu'il ferait ailleurs. La note en haut de la fiche, elle, tient compte du niveau des championnats quand le groupe en mêle plusieurs.</p></section></div>`;
   } else if (onglet === 'sta') {
     const oL = I[11] >= 0 ? ref('L' + I[11], g) : null;
@@ -1071,7 +1077,7 @@ NV.methode = () => {
       A('Réserve, jeunes et joueurs créés par le jeu', `Le tableau ne lit que les équipes premières. Un joueur de réserve ou de jeunes n'a pas de fiche, et les joueurs créés par le jeu n'en ont une que s'ils ont assez joué en équipe première.`,
         `Aucun potentiel n'est lu : le tableau ne dit pas ce qu'un jeune deviendra, seulement ce qu'il a fait.`),
       A('Tout début de partie', `Tant que personne n'a joué dans ton championnat, il n'y a pas de stats, donc pas de notes. Relance le tableau après quelques journées.`,
-        `Le seuil de minutes suit le calendrier de ton championnat : ${nf(RMIN())} minutes aujourd'hui. Si la saison précédente est encore détaillée dans la sauvegarde, elle compte aussi.`),
+        `Le seuil de minutes suit le calendrier de ton championnat : ${nf(RMIN())} minutes aujourd'hui. Si la saison précédente est encore détaillée dans la sauvegarde, elle compte aussi.${ANS.length ? ` Le menu Période propose aussi les ${ANS.length} saisons plus anciennes que la sauvegarde garde en détail, et le cumul de toutes. Une saison ancienne compte les matchs du joueur où qu'il ait joué cette année-là ; le barème entre championnats, mesuré sur les deux dernières saisons, ne s'y applique pas.` : ''}`),
       A('Les matchs que le jeu efface', `Le jeu ne garde le détail joueur par joueur que pour les derniers matchs. Le tableau le range dans un stock et va le chercher dans tes sauvegardes plus anciennes de la saison : ne les supprime pas.`),
       A('Sources et données', `La sauvegarde est lue sur une copie avec fmsave, un logiciel libre de Randal S. Olson (licence MIT). Ta partie n'est jamais modifiée et rien n'est envoyé sur internet. Le jeu enregistre ses montants en livres : ils sont affichés en euros.`),
       A('Les logos', `Ils viennent du pack installé sur ton ordinateur et ne sont pas distribués avec l'outil. Sans pack, le tableau affiche des initiales. Projet de passionnés, sans lien avec l'éditeur du jeu.`)].join('')}</section>`;

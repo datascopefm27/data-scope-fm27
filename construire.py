@@ -93,30 +93,35 @@ if INTEGRE:
         except Exception: pass
         gc.collect()
 
-    def a_la_source(table, utile, an=None):
+    def a_la_source(table, utile, an=None, anciens=None):
         """Ne garde, des la lecture, que les lignes utiles : fmsave construit sinon la table entiere en memoire (des millions de lignes d'historique
         sur une partie longue), et un navigateur n'y survit pas. Le tri fin se fait ensuite sur le texte, comme avant : celui-ci ne fait que degrossir."""
         try:
             import importlib, fmsave._save as fs_
             nb, mod, cl = {'stats': ('build_season_stats', 'season_stats', 'PlayerSeasonStats'), 'histo': ('build_history', 'season_history', 'PlayerSeasonHistory')}[table]
-            m_ = importlib.import_module('fmsave.readers.' + mod); vrai, R_ = getattr(fs_, nb), getattr(m_, cl); vu = [an]
+            m_ = importlib.import_module('fmsave.readers.' + mod); vrai, R_ = getattr(fs_, nb), getattr(m_, cl); vu = [an, True]; cur = [None]
             M_, D_ = (m_._METADATA, m_.decode_season_line) if an is not None else (None, None)
         except Exception: return
 
-        class Meta:          # l'annee de la ligne d'historique en cours : les autres saisons ne sont meme pas decodees
+        class Meta:          # l'annee de la ligne d'historique en cours : on ne decode que la saison precedente, et les saisons plus anciennes des joueurs suivis
             @staticmethod
             def unpack_from(o, i):
-                v = M_.unpack_from(o, i); vu[0] = v[3]; return v
+                v = M_.unpack_from(o, i); vu[0] = v[3]; vu[1] = v[3] == an or (anciens is not None and v[3] < an and cur[0] in anciens); return v
+
+        class Suivi(dict):          # retient le joueur dont le lecteur parcourt les lignes
+            def __getitem__(self, k): cur[0] = k; return dict.__getitem__(self, k)
 
         def fabrique(*x, **y):
-            if vu[0] != an: return None
+            if not vu[1]: return None
             r = R_(*x, **y)
             try: return r if utile(r) else None
             except Exception: return r
 
         def construit(*x, **y):
             setattr(m_, cl, fabrique)
-            if an is not None: m_._METADATA = Meta; m_.decode_season_line = lambda *z: D_(*z) if vu[0] == an else ()
+            if an is not None:
+                m_._METADATA = Meta; m_.decode_season_line = lambda *z: D_(*z) if vu[1] else ()
+                if anciens is not None and len(x) > 3 and isinstance(x[3], dict): x = x[:3] + (Suivi(x[3]),) + x[4:]
             try: rangs, bilan = vrai(*x, **y)
             finally:
                 setattr(m_, cl, R_); setattr(fs_, nb, vrai)
@@ -133,7 +138,7 @@ else:
         print('Copie de la sauvegarde...'); shutil.copy2(SRC, COPIE)
 
     def oublie(*cles): pass
-    def a_la_source(table, utile, an=None): pass
+    def a_la_source(table, utile, an=None, anciens=None): pass
 
     def lire(table, *scope, colonnes=None, fmt='json', garde=None, leger=False):
         import zlib
@@ -352,14 +357,6 @@ for r in lire('player-season-stats', '--all', colonnes=SC, fmt='csv', leger=True
     SS[r['player_uid']][r['kind']].append(r)
 oublie('table:player_season_stats')
 det = lambda r: f(r['high_intensity_sprints']) > 0 or f(r['possession_won']) > 0
-# la saison precedente, quand la sauvegarde en garde le detail (ce n'est pas le cas d'une premiere saison : les stats d'avant le jeu sont sommaires)
-AN = (jour(DEBUT) + dt.timedelta(days=30)).year; HS = C.defaultdict(list)
-a_la_source('histo', lambda r: r.team_slot == 0 and r.minutes > 0 and _genre(r) in ('league', 'cup', 'continental') and (r.high_intensity_sprints > 0 or r.possession_won > 0), an=AN - 1)
-for r in lire('player-season-history', '--all', colonnes='player_uid,kind,season_year,club_uid,team_slot,rated_appearances,average_rating,' + ','.join(K), fmt='csv', leger=True,
-              garde=lambda r: r['season_year'] == str(AN - 1) and r['team_slot'] == '0' and r['kind'] in ('league', 'cup', 'continental') and f(r['minutes']) > 0 and det(r)):
-    HS[r['player_uid']].append(r)
-oublie('table:player_season_history')
-DEUX = sum(1 for u in HS if sum(f(x['minutes']) for x in HS[u]) >= 900) >= 500          # assez de joueurs avec une vraie saison precedente
 niveau = lambda cu: force(club_ligue[cu]) if cu in club_ligue else f(clubs.get(cu, {}).get('reputation'))
 Dt = C.defaultdict(lambda: [0, 0])
 for u, kinds in SS.items():
@@ -368,6 +365,17 @@ for u, kinds in SS.items():
 VIVIER = {c for c, (n, k) in Dt.items() if n >= 40 and k / n >= .9}          # championnats jouables : stats completes
 if LIGUE not in VIVIER: print('Attention : les stats de ton championnat sont incompletes dans cette sauvegarde.'); VIVIER.add(LIGUE)
 MAFORCE = force(LIGUE)
+# les joueurs dont on garde toutes les saisons passees : ceux des championnats jouables, et les miens
+SUIVIS = {u for u in SS if club_ligue.get(P.get(u, {}).get('club_uid')) in VIVIER or P.get(u, {}).get('club_uid') == UID}
+# la saison precedente, quand la sauvegarde en garde le detail (ce n'est pas le cas d'une premiere saison : les stats d'avant le jeu sont sommaires)
+AN = (jour(DEBUT) + dt.timedelta(days=30)).year; HS = C.defaultdict(list); HSA = {}          # HSA : joueur -> annee -> lignes des saisons plus anciennes
+a_la_source('histo', lambda r: r.team_slot == 0 and r.minutes > 0 and _genre(r) in ('league', 'cup', 'continental') and (r.high_intensity_sprints > 0 or r.possession_won > 0), an=AN - 1, anciens={int(u) for u in SUIVIS if u.isdigit()})
+for r in lire('player-season-history', '--all', colonnes='player_uid,kind,season_year,club_uid,team_slot,rated_appearances,average_rating,' + ','.join(K), fmt='csv', leger=True,
+              garde=lambda r: r['season_year'].isdigit() and int(r['season_year']) < AN and r['team_slot'] == '0' and r['kind'] in ('league', 'cup', 'continental') and f(r['minutes']) > 0 and det(r)):
+    if r['season_year'] == str(AN - 1): HS[r['player_uid']].append(r)
+    elif r['player_uid'] in SUIVIS: HSA.setdefault(r['player_uid'], {}).setdefault(int(r['season_year']), []).append(r)
+oublie('table:player_season_history')
+DEUX = sum(1 for u in HS if sum(f(x['minutes']) for x in HS[u]) >= 900) >= 500          # assez de joueurs avec une vraie saison precedente
 
 
 def grp(p):
@@ -589,6 +597,20 @@ for c in LIGS:
     nom = divs[_rang[nat] - 1] if _rang[nat] <= len(divs) else ('%s, championnat de %s' % (pays, tn) if pays else 'Championnat de %s' % tn)
     LIGINFO.append([NATDB.get(nat, ''), 'D%d' % _rang[nat], tn, len(ligues[c]), nom, round(force(c) / 100, 1), 1 if force(c) >= MAFORCE - 1 else 0])
 rnd = lambda v: int(v) if abs(v - round(v)) < 1e-9 else round(v, 2)
+_GARD = ('minutes', 'goals_allowed', 'expected_goals_prevented', 'shots_on_target_faced', 'clean_sheets', 'starts')
+
+
+def ancienne(u, y):          # une saison plus ancienne du joueur, ou qu'il ait joue : [annee, club, note moyenne, matchs notes, totaux]
+    s = C.Counter(); cl_ = C.Counter()
+    for r in HSA[u][y]:
+        cl_[r['club_uid']] += f(r['minutes'])
+        for x in K: s[x] += f(r[x])
+        s['note'] += f(r.get('average_rating')) * f(r.get('rated_appearances')); s['notes'] += f(r.get('rated_appearances'))
+        if f(r['shots_on_target_faced']) > 0:
+            for x in _GARD: s['g_' + x] += f(r[x])
+    return [y, clubs.get(cl_.most_common(1)[0][0], {}).get('short_name') or '', round(s['note'] / s['notes'], 2) if s['notes'] else 0, int(s['notes']), [rnd(s.get(k, 0)) for k in RK]]
+
+
 pool, MOI = [], {}
 for u, s in TOT2.items():
     q = P[u]; mien = q['club_uid'] == UID
@@ -605,9 +627,19 @@ for u, s in TOT2.items():
                  [int(TOT[u]['starts'] + TOT[u]['subs']), int(TOT[u]['starts']), round(note(u), 2), int(f(q['left_foot'])), int(f(q['right_foot'])), q['birth_date'] or '', q['natural_positions'] or '',
                   q['accomplished_positions'] or '', q['contract_squad_status'] or '', (q['contract_start'] or '')[:10], (q['contract_end'] or '')[:10], LI.get(lg_, -1), int(TOT[u]['goals']), int(TOT[u]['assists']),
                   (q['club_join_date'] or '')[:10], round(s['lev'])], 0, [rnd(TOT[u].get(k, 0)) for k in RK], [rnd(S1[u].get(k, 0)) for k in RK] if DEUX else None,
-                 [round(S1[u]['note'] / S1[u]['notes'], 2) if S1[u]['notes'] else 0, int(S1[u]['notes']), round(note(u), 2), int(TOT[u]['notes']), (clubs.get(CLUBP.get(u), {}).get('short_name') or '')]])
+                 [round(S1[u]['note'] / S1[u]['notes'], 2) if S1[u]['notes'] else 0, int(S1[u]['notes']), round(note(u), 2), int(TOT[u]['notes']), (clubs.get(CLUBP.get(u), {}).get('short_name') or '')],
+                 [ancienne(u, y) for y in sorted(HSA.get(u, {}), reverse=True)] if DEUX else []])
     if mien: MOI[u] = (o, [None if x is None else round(x, M[g][i][2]) for i, x in enumerate(raw)])
 PER = 'sur deux saisons' if DEUX else 'cette saison'
+SAISON = (lambda d0: str(d0.year) if d0.month <= 4 else '%d-%02d' % (d0.year, (d0.year + 1) % 100))(jour(DEBUT) + dt.timedelta(days=30))
+_ml = set(ligues[LIGUE]); ANSI = []
+for y in sorted({e[0] for p_ in pool for e in p_[23]}, reverse=True):
+    m_ = sorted(e[4][0] for p_ in pool if p_[15] in _ml for e in p_[23] if e[0] == y and e[4][0] > 0)
+    seuil_ = max(270, round(.5 * (m_[int(.9 * len(m_))] if m_ else 900) / 10) * 10); n_ = sum(1 for p_ in pool for e in p_[23] if e[0] == y and e[4][0] >= seuil_)
+    if n_ >= 60: ANSI.append([y, ('%d-%02d' % (y, (y + 1) % 100)) if '-' in SAISON else str(y), seuil_, n_])
+_gardees = {a_[0] for a_ in ANSI}
+for p_ in pool: p_[23] = [e for e in p_[23] if e[0] in _gardees]
+if ANSI: print('Saisons plus anciennes gardees : %s' % ', '.join('%s (%d joueurs)' % (a_[1], a_[3]) for a_ in ANSI))
 COR = ('Centiles ramenés au niveau de ton championnat : la correction est mesurée dans ta sauvegarde, sur %d joueurs qui ont changé de niveau entre les deux saisons, et bornée pour les championnats très éloignés du tien.' % NBMOUV if EFFET
        else 'Centiles sans correction selon la force du championnat : la sauvegarde ne contient pas deux saisons détaillées pour la mesurer.')
 print(f'Vivier : {len(VIVIER)} championnats, {len(pool)} joueurs | {PER} | minutes de reference : {REFMIN} | correction de niveau : {len(EFFET)} stats sur {NBMOUV} joueurs mobiles')
@@ -1203,7 +1235,7 @@ for u in {UID} | {str(t[2]) for a_ in advx.values() for t in a_['t']} | {str(m['
 an = int(JOUR[:4]); y1 = an if JOUR[5:7] <= '06' else an + 1
 if not any(p[7] == str(y1) for p in pool): y1 = an
 D = {'cfg': {'club': NOM, 'uid': UID, 'jour': JOUR, 'comps': [[g, LIB[g][1], LIB[g][0]] for g in GR], 'y1': str(y1), 'y2': str(y1 + 1), 'pmin': POOLMIN, 'pmax': max(POOLMIN + 300, round(MX * 1.2 / 100) * 100),
-             'rmin': REFMIN, 'nviv': len(VIVIER), 'tac': TACTXT, 'per': PER, 'cor': COR, 'efx': EFX, 'maforce': round(MAFORCE), 'rminc': RMIN_C, 'rminp': RMIN_P if DEUX else None, 'nmouv': NBMOUV, 'saison': (lambda d0: str(d0.year) if d0.month <= 4 else '%d-%02d' % (d0.year, (d0.year + 1) % 100))(jour(DEBUT) + dt.timedelta(days=30)), 'rk': RK, 'ligs': LIGINFO, 'lig': LI.get(LIGUE, -1), 'eur': EUR, 'form': dsn, 'slots': SLOTS, 'posj': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSJ.items() if u in G and P[u]['club_uid'] == UID},
+             'rmin': REFMIN, 'nviv': len(VIVIER), 'tac': TACTXT, 'per': PER, 'cor': COR, 'efx': EFX, 'maforce': round(MAFORCE), 'rminc': RMIN_C, 'rminp': RMIN_P if DEUX else None, 'ans': ANSI, 'nmouv': NBMOUV, 'saison': (lambda d0: str(d0.year) if d0.month <= 4 else '%d-%02d' % (d0.year, (d0.year + 1) % 100))(jour(DEBUT) + dt.timedelta(days=30)), 'rk': RK, 'ligs': LIGINFO, 'lig': LI.get(LIGUE, -1), 'eur': EUR, 'form': dsn, 'slots': SLOTS, 'posj': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSJ.items() if u in G and P[u]['club_uid'] == UID},
              'posr': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSR.items() if u in G and P[u]['club_uid'] == UID}, 'nrec': len(_dj)}, 'colE': colE, 'dsr': dsr,
      'all': [], 'pl': [], 'g': None, 'col': col, 'colx': colx, 'cor': ccor, 'teams': cteams, 'verdict': verdict, 'prog': None, 'nref': 0, 'k': [],
      'gk': {g: [GN[g], len(REFP[g]), [[m[0], m[2], m[3]] for m in M[g]]] for g in GN}, 'om': om, 'pool': pool, 'sq': sq, 'sqk': sqk, 'xy': xy, 'dsn': dsn, 'forme': forme, 'fm': fm,
