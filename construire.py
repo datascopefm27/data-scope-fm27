@@ -312,6 +312,11 @@ MESJ = lire('players', '--managed-club', fmt='csv')
 # ====================================================================== 2. joueurs et stats de la saison
 PC = 'uid,name,age,height_cm,nation_id,club_uid,club_short_name,natural_positions,accomplished_positions,transfer_value,transfer_value_state,contract_wage,contract_end,on_loan,loan_parent_club_name,contract_clauses,left_foot,right_foot,birth_date,contract_squad_status,contract_start,club_join_date'
 P = {r['uid']: r for r in lire('players', '--all', colonnes=PC, fmt='csv')}
+# quelques joueurs crees par le jeu ont un nom que le lecteur ne sait pas lire (25 sur 158 000 dans une partie de deux saisons, davantage ensuite) :
+# ils gardent leurs stats et sont designes par la fin de leur numero dans la sauvegarde, sans quoi tout calcul sur le nom s'arrete
+sans_nom = lambda u: 'Joueur ' + str(u)[-5:]
+for _u, _q in P.items():
+    if not (_q['name'] or '').strip(): _q['name'] = sans_nom(_u)
 K = ('starts minutes goals expected_goals expected_assists shots_on_target passes_attempted passes_completed progressive_passes key_passes clear_cut_chances_created crosses_attempted crosses_completed dribbles '
      'high_intensity_sprints aerial_challenges_attempted headers_won tackles_attempted tackles_completed interceptions blocks shots_blocked clearances possession_won fouls_against clean_sheets goals_allowed '
      'expected_goals_prevented shots_on_target_faced assists shots non_penalty_expected_goals open_play_key_passes possession_lost pressures_completed distance_km').split()
@@ -866,7 +871,7 @@ def detail(m):
     a, b = m['a'], m['b']; o = {'v': [list(m['v'][k]) if isinstance(m['v'].get(k), tuple) else m['v'].get(k) for _, k, _, _, _ in S14]}
     if a and b: o['ok'], o['ko'] = analyse(m); o['po'] = [a['possession_percent'], b['possession_percent']]; o['s'] = [[l, a[k], b[k]] for l, k in DET]
     p = sorted(m['p'], key=lambda r: -(r['rating'] or 0))
-    if p: o['p'] = [[r['player_name'], POSTE.get(r['position'], ''), r['minutes'], r['rating'], r['goals'] or 0, r['assists'] or 0, 0 if r['entered_at_minute'] else 1] for r in p]
+    if p: o['p'] = [[r['player_name'] or sans_nom(r['player_uid']), POSTE.get(r['position'], ''), r['minutes'], r['rating'], r['goals'] or 0, r['assists'] or 0, 0 if r['entered_at_minute'] else 1] for r in p]
     return o
 
 
