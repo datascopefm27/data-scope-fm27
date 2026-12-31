@@ -1021,16 +1021,21 @@ try:
     TT = TT0; tac = next((x for x in TT if x.get('index') == 0), TT[0] if TT else None)
 except SystemExit: tac = None
 if tac:
-    par = C.defaultdict(list)
+    # Le jeu decrit deux dispositifs, avec et sans ballon, ranges chacun dans son ordre : la n-ieme place de l'un n'est pas celle de l'autre
+    # (un 3-4-1-2 qui defend en 5-2-1-2 donnait un buteur associe a un milieu defensif). Le poste d'une place est celui du dispositif AVEC
+    # ballon : c'est lui que le jeu note dans les matchs et qui donne son nom a la formation. Les roles sont ranges par ligne, chacun de son cote.
+    par = C.defaultdict(list); _piston = {5: 'wing_back_right', 6: 'wing_back_left'}; _cote0 = lambda p_: -1 if p_.endswith('_left') else 1 if p_.endswith('_right') else 0
     for sl in tac['slots']:
-        ip_ = next((x for x in sl['in_possession_positions'] if x in GPOS), None) or {5: 'wing_back_right', 6: 'wing_back_left'}.get((sl.get('in_possession_positions_code') or [None])[0])
-        op_ = next((x for x in sl['out_of_possession_positions'] if x in GPOS), None) or ip_
-        if ip_ or op_: SLOTS.append([ip_ or op_, op_ or ip_, GPOS[op_ or ip_]])
-        p_ = next((x for x in sl['in_possession_positions'] + sl['out_of_possession_positions'] if x in GPOS), None)
-        if p_: par[GPOS[p_]].append([r_ for r_ in (sl.get('in_possession_role'), sl.get('out_of_possession_role')) if r_])
-    for g, rs in par.items():
-        tacn[g] = len(rs); noms = []; w = {}
-        for r_ in [x for y in rs for x in y]:
+        ip_ = next((x for x in sl['in_possession_positions'] if x in GPOS), None) or _piston.get((sl.get('in_possession_positions_code') or [None])[0])
+        op_ = next((x for x in sl['out_of_possession_positions'] if x in GPOS), None) or _piston.get((sl.get('out_of_possession_positions_code') or [None])[0])
+        p_ = ip_ or op_
+        if p_:          # le poste sans ballon n'est garde en second que s'il decrit visiblement la meme place : meme ligne, meme cote
+            SLOTS.append([p_, op_ if op_ and GPOS[op_] == GPOS[p_] and _cote0(op_) == _cote0(p_) else p_, GPOS[p_]])
+        if ip_ and sl.get('in_possession_role'): par[GPOS[ip_]].append(sl['in_possession_role'])
+        if op_ and sl.get('out_of_possession_role'): par[GPOS[op_]].append(sl['out_of_possession_role'])
+    for g, n_ in C.Counter(sl[2] for sl in SLOTS).items():
+        tacn[g] = n_; noms = []; w = {}
+        for r_ in par.get(g, []):
             fr_ = ROLE.get(r_, r_)
             if fr_ not in noms: noms.append(fr_)
             for cle, stats in DEMANDE:

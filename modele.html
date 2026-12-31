@@ -522,8 +522,10 @@ for (const p of P) { p[19] = p[10]; if (CHOIX[p[0]]) p[10] = CHOIX[p[0]] }
 // groupes de comparaison : c'est lui qui donne son sens au centile
 const GRP = [['viv', `Les ${C.nviv} championnats jouables`, () => true]];
 if (C.lig >= 0) GRP.push(['lig', 'Mon championnat', p => p[18][11] === C.lig]);
-if (EUR.size >= 8) GRP.push(['eur', 'Ma coupe continentale', p => EUR.has(p[15])]);
-let grp = EUR.size >= 8 ? 'eur' : 'viv';
+// la coupe continentale ne sert de groupe que si ses clubs sont dans le vivier : quand peu de championnats ont des stats détaillées, il n'en reste parfois que deux ou trois
+const EURV = new Set(P.filter(p => EUR.has(p[15])).map(p => p[15])).size >= 8;
+if (EURV) GRP.push(['eur', 'Ma coupe continentale', p => EUR.has(p[15])]);
+let grp = EURV ? 'eur' : 'viv';
 // adresse directe : « ?g=lig&per=c » choisit le groupe de comparaison et la période à l'ouverture
 { const q_ = new URLSearchParams(location.search), g_ = q_.get('g'), pe = q_.get('per'); if (g_ && (GRP.some(x => x[0] === g_) || (/^L\d+$/.test(g_) && C.ligs[+g_.slice(1)]))) grp = g_; if ((pe === 'c' || pe === 'p') && P[0] && P[0][21]) PERI = pe }
 const pred = k => k[0] === 'L' ? (i => p => p[18][11] === i)(+k.slice(1)) : GRP.find(g => g[0] === k)[2];
@@ -538,6 +540,9 @@ const ref = (k, g) => {                       // joueurs de référence du group
   for (const s in S) so[s] = L.map(aj ? p => ramene(p, s, g) : S[s].f).filter(v => v !== null).sort((a, b) => a - b);
   const o = cache[id] = {n: L.length, so, L, aj, g}; o.moy = L.map(p => moy(p, o)).filter(v => v !== null).sort((a, b) => a - b); return o;
 };
+// ressemblance de deux joueurs : écart type entre leurs centiles, rapporté à celui de deux joueurs pris au hasard (41 points).
+// 100 % : mêmes centiles partout ; 0 % : aussi différents que deux joueurs quelconques. Un seul gros écart pèse lourd.
+const proche = (me, q, o, R) => { let d = 0, k = 0; R.forEach((s, i) => { const c = cen(q, s, o); if (c !== null && me[i] !== null) { d += (c - me[i]) ** 2; k++ } }); return k >= 6 ? Math.max(0, Math.round(100 * (1 - Math.sqrt(d / k) / 40.8))) : null };
 const pc = (v, a, inv) => {                   // centile à rang moyen
   if (v === null || !a.length) return null; let lo = 0, hi = a.length;
   while (lo < hi) { const m = lo + hi >> 1; a[m] < v ? lo = m + 1 : hi = m } let up = lo; while (up < a.length && a[up] === v) up++;
@@ -646,7 +651,7 @@ async function carteFiche(p) {
   const h = Math.min(40, (984 - 290 - 14) / Math.max(B.length, 1)); B.forEach(([s_, v], i) => { const y = 290 + i * h + h / 2; x.textBaseline = 'middle'; x.textAlign = 'left'; x.font = `500 22px ${T}`; x.fillStyle = '#e2e8f0'; x.fillText(S[s_].l, px + 28, y);
     rr(px + 330, y - 7, 270, 14, 7); x.fillStyle = '#ffffff14'; x.fill(); rr(px + 330, y - 7, Math.max(14, 270 * v / 100), 14, 7); x.fillStyle = col(v); x.fill(); x.textAlign = 'right'; x.font = `800 23px ${T}`; x.fillStyle = col(v); x.fillText(v, px + pw - 28, y) }); x.textBaseline = 'alphabetic';
   // points forts, points faibles, profils proches
-  const me = RAD[g].map(s => cen(p, s, o)), sim = P.filter(q => q !== p && q[10] === g && q[12] >= C.pmin).map(q => { let d = 0, c = 0; RAD[g].forEach((s, i) => { const v = cen(q, s, o); if (v !== null && me[i] !== null) { d += Math.abs(v - me[i]); c++ } }); return c >= 6 ? [q, Math.round(100 - d / c)] : null }).filter(Boolean).sort((a, b) => b[1] - a[1]).slice(0, 5);
+  const me = RAD[g].map(s => cen(p, s, o)), sim = P.filter(q => q !== p && q[10] === g && q[12] >= C.pmin).map(q => [q, proche(me, q, o, RAD[g])]).filter(x => x[1] !== null).sort((a, b) => b[1] - a[1]).slice(0, 5);
   const bloc = (y, hh, t, coul, L, f) => { panneau(k, 1314, y, 540, hh); x.textAlign = 'left'; x.font = `800 26px ${F}`; x.fillStyle = '#fff'; x.fillText(t, 1340, y + 46); rr(1854 - 26 - 56, y + 24, 56, 26, 8); x.fillStyle = coul; x.fill(); L.forEach((r, i) => f(r, i, y + 96 + i * 46)) };
   const lstat = c => (r, i, y) => { x.textAlign = 'left'; x.font = `700 23px ${T}`; x.fillStyle = c; x.fillText((i + 1) + '.', 1340, y); x.font = `500 23px ${T}`; x.fillStyle = '#e2e8f0'; x.fillText(S[r[0]].l, 1372, y); x.textAlign = 'right'; x.font = `800 23px ${T}`; x.fillStyle = col(r[1]); x.fillText(r[1], 1828, y) };
   bloc(176, 254, 'POINTS FORTS', '#00d05f', tous.slice(0, 4), lstat('#00d05f')); bloc(446, 208, 'POINTS FAIBLES', '#f25f4c', tous.slice(-3).reverse(), lstat('#f25f4c'));
@@ -747,7 +752,7 @@ function fiche() {
   if (onglet === 'res') {
     const tri = R.map((s, i) => [S[s].l, cs[i]]).filter(x => x[1] !== null).sort((a, b) => b[1] - a[1]), forts = tri.filter(x => x[1] >= 75).slice(0, 4), faibles = tri.filter(x => x[1] <= 30).reverse().slice(0, 3);
     const lst = a => a.length ? a.map(x => `<div class="fx-r"><span>${x[0]}</span>${chip(x[1])}</div>`).join('') : '<p class="mut">Aucun.</p>';
-    const ail = [...new Set([I[11], C.lig, 0, 1, 2, 3, 4, 5].filter(i => i >= 0))].slice(0, 6).map(i => { const v = note(p, 'L' + i); return `<div class="fx-r"><span>${drap(C.ligs[i][0])} ${ligNom(i)}${i === I[11] ? ' <b>(le sien)</b>' : i === C.lig ? ' <b>(le tien)</b>' : ''}</span>${chip(v)}</div>` }).join('');
+    const ail = [...new Set([I[11], C.lig, 0, 1, 2, 3, 4, 5].filter(i => i >= 0 && i < C.ligs.length))].slice(0, 6).map(i => { const v = note(p, 'L' + i); return `<div class="fx-r"><span>${drap(C.ligs[i][0])} ${ligNom(i)}${i === I[11] ? ' <b>(le sien)</b>' : i === C.lig ? ' <b>(le tien)</b>' : ''}</span>${chip(v)}</div>` }).join('');
     corps = `<div class="fx-3"><section class="c"><h2>Repères</h2><div class="fx-k">${kpi.map(k => `<div><span class="mut">${k[0]}</span><b>${k[1]}</b><small class="mut">${k[2]}</small></div>`).join('')}</div>${pieds(I[3], I[4])}</section>
       <section class="c"><h2>Ses chiffres comme ${GNOM[g]}</h2><p class="mut">Centiles ${PER()}, face à ${o.n} joueurs du poste (${gnom(grp).toLowerCase()}) : 80 veut dire meilleur que 80 % d'entre eux.${o.aj ? ' Stats ramenées au niveau de ton championnat.' : ''}</p><svg id="fx-pz" class="fx-pz"></svg></section>
       <section class="c"><h2>Points forts</h2>${lst(forts)}<h2>Points faibles</h2>${lst(faibles)}<h2>Sa note face à chaque championnat</h2><div class="fx-g2">${ail}</div><p class="mut">Ses chiffres bruts, classés parmi les seuls joueurs du poste de chaque championnat : ce n'est pas une prédiction de ce qu'il ferait ailleurs. La note en haut de la fiche, elle, tient compte du niveau des championnats quand le groupe en mêle plusieurs.</p></section></div>`;
@@ -770,12 +775,12 @@ function fiche() {
       <p class="mut">Joueurs semblables : même championnat, même poste, note à 10 points près, âge à 3 ans près, hors joueurs prêtés. Ce n'est pas une estimation de prix, seulement une comparaison.</p></section>
       <section class="c"><h2>Attributs</h2>${a ? `<div class="fx-at">${a[2].map(([n, l]) => `<div><b>${n}</b>${l.map(([x, v]) => `<div class="fx-r"><span>${x}</span><span>${v}</span></div>`).join('')}</div>`).join('')}</div>` : '<p class="mut">Les attributs ne sont affichés que pour tes propres joueurs, comme dans le jeu. Pour les autres, l\'outil ne lit ni les attributs ni le potentiel caché : la fiche repose sur ce qu\'ils ont fait sur le terrain.</p>'}</section></div>`;
   } else {
-    const ov = ref('viv', g), me = RAD[g].map(s => cen(p, s, ov)), N = notes(grp, g);
-    const sim = P.filter(q => q !== p && q[10] === g && q[12] >= C.pmin).map(q => { let d = 0, k = 0; RAD[g].forEach((s, i) => { const c = cen(q, s, ov); if (c !== null && me[i] !== null) { d += Math.abs(c - me[i]); k++ } }); return k >= 6 ? [q, Math.round(100 - d / k)] : null }).filter(Boolean).sort((a, b) => b[1] - a[1]).slice(0, 10);
+    const N = notes(grp, g);          // mêmes centiles que ceux affichés sur la fiche : même groupe de comparaison, même période
+    const sim = P.filter(q => q !== p && q[10] === g && MIN(q) >= RMIN()).map(q => [q, proche(cs, q, o, R)]).filter(x => x[1] !== null).sort((a, b) => b[1] - a[1]).slice(0, 10);
     const miens = P.filter(q => q[10] === g && q[15] === C.uid).map(q => [q, note(q)]).sort((a, b) => (b[1] ?? -1) - (a[1] ?? -1));
     const lig = (q, x) => `<tr data-j="${q[0]}"><td>${logo(q[15])} <b>${esc(q[1])}</b> <span class="mut">${q[3]} ans · ${esc(q[2])}</span></td><td>${eur(q[5])}</td><td>${q[7] || '–'}</td><td>${chip(N.get(q[0]))}</td>${x === undefined ? '' : `<td>${x} %</td>`}</tr>`;
     corps = `<div class="fx-2"><section class="c"><h2>Les 10 joueurs qui lui ressemblent le plus</h2><table class="fx-t fx-cl"><thead><tr><th>Joueur</th><th>Valeur</th><th>Contrat</th><th>Note</th><th>Proche à</th></tr></thead><tbody>${sim.map(x => lig(x[0], x[1])).join('')}</tbody></table>
-      <p class="mut">Proche à : 100 moins l'écart moyen entre leurs centiles, stat par stat, parmi les ${nf(P.filter(q => q[10] === g).length)} joueurs du poste. Clique un joueur pour le comparer à ${esc(p[1].split(' ').pop())}.</p></section>
+      <p class="mut">Proche à : 100 % si leurs centiles sont les mêmes stat par stat, 0 % s'ils diffèrent autant que deux joueurs pris au hasard. Mêmes centiles que sur la fiche (${esc(gnom(grp))}, ${PER()}). Un seul gros écart suffit à faire baisser le chiffre. Clique un joueur pour le comparer à ${esc(p[1].split(' ').pop())}.</p></section>
       <section class="c"><h2>À ce poste dans ton équipe</h2><table class="fx-t fx-cl"><thead><tr><th>Joueur</th><th>Valeur</th><th>Contrat</th><th>Note</th></tr></thead><tbody>${miens.map(x => lig(x[0])).join('')}</tbody></table>
       <p class="mut">${p[15] === C.uid ? '' : n === null ? '' : `Avec sa note de ${n}, il se placerait ${ord(1 + miens.filter(x => (x[1] ?? -1) > n).length)} sur ${miens.length + 1} à ce poste dans ton équipe.`}</p></section></div>`;
   }
@@ -897,9 +902,9 @@ function mercato() {
       const L = P.filter(x => fold(x[1]).includes(t)).sort((a, b) => (b[15] === C.uid) - (a[15] === C.uid) || b[12] - a[12]).slice(0, 13).map(p => [p, N(p[10]).get(p[0])]);
       $('mx-l').innerHTML = `<h3>Recherche : ${L.length ? L.length + ' joueur' + (L.length > 1 ? 's' : '') : 'aucun joueur trouvé'}</h3><table class="fx-t fx-cl">${mTete}<tbody>${L.map(x => mLigne(x, 1)).join('')}</tbody></table><p class="mut">Chaque joueur est noté à son propre poste. Clique un joueur pour ouvrir sa fiche.</p>`; return;
     }
-    const dedans = mes.map(p => [p, noteAs(p, poste)]).sort((a, b) => (b[1] ?? -1) - (a[1] ?? -1)), ou = p => { const x = SL.find(q => q.j === p); return x ? (x === sel ? 'titulaire ici' : 'titulaire, ' + (POSC[x.p] || '').toLowerCase()) : 'remplaçant' };
+    const duPoste = p => p[10] === poste || peut(p, sel), dedans = mes.map(p => [p, noteAs(p, poste)]).sort((a, b) => duPoste(b[0]) - duPoste(a[0]) || (b[1] ?? -1) - (a[1] ?? -1)), ou = p => { const x = SL.find(q => q.j === p); return x ? (x === sel ? 'titulaire ici' : 'titulaire, ' + (POSC[x.p] || '').toLowerCase()) : 'remplaçant' };
     const mieux = P.filter(p => p[10] === poste && p[15] !== C.uid && !p[8] && p[5] !== null && p[5] <= budget && p[3] <= agemax && MIN(p) >= RMIN() && (!niv || p[11]) && (!COTE(sel.p) || aCote(p, COTE(sel.p) < 0 ? 'L' : 'R'))).map(p => [p, N(poste).get(p[0])]).filter(x => x[1] !== null && x[1] > seuil).sort((a, b) => b[1] - a[1] || a[0][5] - b[0][5]);
-    $('mx-l').innerHTML = `<h3>Tous tes joueurs, notés à cette place</h3><table class="fx-t fx-cl">${mTete}<tbody>${dedans.slice(0, 7).map(x => mLigne(x, 0, 1, ou(x[0]) + (x[0][10] !== poste && !peut(x[0], sel) ? ' · hors poste' : ''))).join('') || '<tr><td class="mut" colspan="6">Aucun de tes joueurs n\'est classé à ce poste.</td></tr>'}</tbody></table>
+    $('mx-l').innerHTML = `<h3>Tes joueurs à cette place : ceux du poste d'abord</h3><table class="fx-t fx-cl">${mTete}<tbody>${dedans.slice(0, 7).map(x => mLigne(x, 0, 1, ou(x[0]) + (duPoste(x[0]) ? '' : ' · hors poste'))).join('') || '<tr><td class="mut" colspan="6">Aucun de tes joueurs n\'est classé à ce poste.</td></tr>'}</tbody></table>
       <h3>Les mieux notés à ce poste${COTE(sel.p) ? (COTE(sel.p) < 0 ? ', côté gauche' : ', côté droit') : ''} : ${mieux.length} joueur${mieux.length > 1 ? 's' : ''}</h3><table class="fx-t fx-cl">${mTete}<tbody>${mieux.slice(0, 5).map(x => mLigne(x, 1)).join('') || '<tr><td class="mut" colspan="6">Aucun joueur mieux noté avec ces critères.</td></tr>'}</tbody></table>
       <p class="mut">Mieux notés que ton titulaire le moins bien noté à ce poste, hors prêtés, ${nf(RMIN())} minutes ou plus. La note classe des chiffres, pas un niveau. Le budget du club n'est pas dans la sauvegarde.</p>`;
   };
