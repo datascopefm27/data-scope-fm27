@@ -234,23 +234,46 @@ DEBUT = str(jour(DEBUT) - dt.timedelta(days=30)); FIN = str(jour(DEBUT) + dt.tim
 ok = lambda r: DEBUT <= r['date'] < FIN
 MESCOMPS = sorted({r['competition_id'] for r in fx0 if miens(r) and ok(r) and officielle(r['competition_id'])}, key=lambda c: c != LIGUE)
 
-# ---- stock permanent : rien n'en est jamais retire (le jeu efface le detail des joueurs des matchs anciens)
+# ---- stock permanent : le jeu efface le detail des joueurs des matchs anciens, le stock le garde d'une lecture a l'autre.
+# Il est range par club : il peut donc contenir les matchs d'une AUTRE partie du meme club (copie, partie en ligne, match rejoue apres un rechargement).
+# La sauvegarde lue fait foi. Son calendrier n'est jamais complete par le stock, et une ligne du stock n'est reprise que si elle decrit un match
+# que cette sauvegarde connait : joue le meme jour, entre les memes equipes, sur le meme score.
 STOCK = os.path.join(ICI, 'stock', UID); os.makedirs(STOCK, exist_ok=True)
-
-
-def verser(nom, lignes, cle, mieux):
-    p = os.path.join(STOCK, nom + '.json'); S0 = json.load(open(p, encoding='utf-8')) if os.path.exists(p) else {}
-    for r in lignes:
-        k = '|'.join(str(r.get(c)) for c in cle)
-        if k not in S0 or mieux(r, S0[k]): S0[k] = r
-    json.dump(S0, open(p + '.tmp', 'w', encoding='utf-8'), ensure_ascii=False); os.replace(p + '.tmp', p)
-    return _court(list(S0.values()))
-
-
+ISSUE = {}
 m_fx = lambda n, o: n['played'] or not o['played']
 m_tm = lambda n, o: bool(n.get('detailed_report')) or not o.get('detailed_report')
 m_pm = lambda n, o: n['minutes'] is not None or o['minutes'] is None
-fx = verser('matchs-club', fx0, ('date', 'home_team_id', 'away_team_id'), m_fx)
+
+
+def calendrier(lignes):          # le calendrier de la sauvegarde lue, sans doublon ; on retient le score de chaque match joue
+    S0 = {}
+    for r in lignes:
+        k = '|'.join(str(r.get(c)) for c in ('date', 'home_team_id', 'away_team_id'))
+        if k not in S0 or m_fx(r, S0[k]): S0[k] = r
+    for r in S0.values():
+        if r.get('played') and r.get('home_goals') is not None: ISSUE[r['date'], r['home_team_id'], r['away_team_id']] = [r['home_goals'], r['away_goals']]
+    return _court(list(S0.values()))
+
+
+def score_de(r):          # le score, dans la sauvegarde lue, du match que decrit une ligne d'equipe ou de joueur ; None si elle ne le connait pas
+    if 'home_team_id' in r: return ISSUE.get((r['date'], r['home_team_id'], r['away_team_id']))
+    o = r.get('opponent_team_id'); return ISSUE.get((r['date'], EQUIPE, o)) or ISSUE.get((r['date'], o, EQUIPE))
+
+
+def verser(nom, lignes, cle, mieux, confirme=False):
+    p = os.path.join(STOCK, 'v2-' + nom + '.json'); S0 = json.load(open(p, encoding='utf-8')) if os.path.exists(p) else {}
+    bon = {k: o for k, o in S0.items() if o.get('_score') is not None and o['_score'] == score_de(o)}          # ce que cette sauvegarde confirme
+    for r in lignes:
+        r['_score'] = score_de(r)
+        if confirme and r['_score'] is None: continue          # ligne venue d'un autre fichier : le match doit exister dans la sauvegarde lue
+        k = '|'.join(str(r.get(c)) for c in cle)
+        if k not in bon or mieux(r, bon[k]): bon[k] = r
+    S0.update(bon)          # les lignes d'une autre partie restent dans le fichier, sans jamais etre servies ici
+    json.dump(S0, open(p + '.tmp', 'w', encoding='utf-8'), ensure_ascii=False); os.replace(p + '.tmp', p)
+    return _court(list(bon.values()))
+
+
+fx = calendrier(fx0)
 tm = verser('equipes-club', tm0, ('date', 'home_team_id', 'team_id'), m_tm)
 pm = verser('joueurs-club', pm0, ('player_uid', 'date', 'opponent_team_id'), m_pm)
 def anciennes():
@@ -279,9 +302,10 @@ def anciennes():
         print('  ancienne sauvegarde du', d, ':', os.path.basename(x)); shutil.copy2(x, vieille)
         c = lit('clubs')
         if c and str(c[0]['uid']) == UID:
-            fx = verser('matchs-club', lit('fixtures'), ('date', 'home_team_id', 'away_team_id'), lambda n, o: False)        # le calendrier le plus recent fait foi
-            tm = verser('equipes-club', lit('team-match-stats'), ('date', 'home_team_id', 'team_id'), m_tm)
-            pm = verser('joueurs-club', lit('player-match-stats'), ('player_uid', 'date', 'opponent_team_id'), lambda n, o: o['minutes'] is None and n['minutes'] is not None)
+            # le calendrier de la sauvegarde lue fait foi : de l'ancienne, on ne reprend que le detail des matchs qu'elle connait
+            verser('equipes-club', lit('team-match-stats'), ('date', 'home_team_id', 'team_id'), m_tm, confirme=True)
+            verser('joueurs-club', lit('player-match-stats'), ('player_uid', 'date', 'opponent_team_id'), lambda n, o: o['minutes'] is None and n['minutes'] is not None, confirme=True)
+            tm = verser('equipes-club', tm0, ('date', 'home_team_id', 'team_id'), m_tm); pm = verser('joueurs-club', pm0, ('player_uid', 'date', 'opponent_team_id'), m_pm)
         else: print('    autre carriere : ignoree')
         reg[cle] = d; json.dump(reg, open(reg_p, 'w', encoding='utf-8'))
     if os.path.exists(vieille): os.remove(vieille)
@@ -291,7 +315,7 @@ def anciennes():
 anciennes()
 CFX, CTM = {}, {}
 for cid in MESCOMPS:
-    CFX[cid] = verser('matchs-%d' % cid, lire('fixtures', '--competition', str(cid)), ('date', 'home_team_id', 'away_team_id'), m_fx)
+    CFX[cid] = calendrier(lire('fixtures', '--competition', str(cid)))
     CTM[cid] = verser('equipes-%d' % cid, lire('team-match-stats', '--competition', str(cid)), ('date', 'home_team_id', 'team_id'), m_tm)
 
 
@@ -893,7 +917,7 @@ _ce = C.Counter(str(q[k]) for c in NIV[1:] for q in CFX.get(c, []) if q['date'] 
 EUR = sorted(u for u, n in _ce.items() if n >= 6)          # les clubs de la phase principale, pas ceux sortis aux tours preliminaires
 for cid in NIV:
     if cid not in CFX:
-        CFX[cid] = verser('matchs-%d' % cid, lire('fixtures', '--competition', str(cid)), ('date', 'home_team_id', 'away_team_id'), m_fx)
+        CFX[cid] = calendrier(lire('fixtures', '--competition', str(cid)))
         CTM[cid] = verser('equipes-%d' % cid, lire('team-match-stats', '--competition', str(cid)), ('date', 'home_team_id', 'team_id'), m_tm)
 FK = ('possession_percent final_third_passes progressive_passes expected_goals shots clear_cut_chances crosses_completed crosses_attempted corners shots_on_target blocked_shots '
       'tackles_completed tackles_attempted headers_won aerial_challenges_attempted').split()
