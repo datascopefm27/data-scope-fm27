@@ -16,12 +16,14 @@ Projet de fans, sans lien avec Sports Interactive ni SEGA. Football Manager est 
 ## En version site : déposer sa sauvegarde dans une page
 
 Le dossier `site/` contient une page (`index.html`) où l'on glisse son fichier `.fm`. La
-sauvegarde est lue dans le navigateur, sans rien installer et sans rien envoyer : la page
+sauvegarde est lue dans le navigateur, sans rien installer et sans jamais être envoyée : la page
 charge Pyodide (un Python pour navigateur) et fmsave, puis construit le même tableau de bord.
 
 - Compte quelques minutes par lecture, sur un ordinateur, avec Chrome ou Edge.
 - Les logos ne s'affichent pas : la page ne peut pas lire le pack installé sur l'ordinateur.
 - Les matchs anciens ne sont pas repris d'autres sauvegardes : une seule est lue à la fois.
+- La page en ligne compte ses visites avec GoatCounter, sans cookie et sans charger de script tiers :
+  passages, provenance, lecture réussie ou échouée. Rien de la sauvegarde n'est transmis.
 - Après un changement de `construire.py` ou de `modele.html`, relance `python site/generer.py`.
 
 ## Le plus simple : demander à Claude
