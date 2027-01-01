@@ -466,7 +466,8 @@ const hash=()=>{const h=location.hash.slice(1);show(V.some(v=>v[0]===h)?h:'colle
 const P = D.pool, C = D.cfg, ri = Object.fromEntries(C.rk.map((k, i) => [k, i])), fold = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 // période des stats : '2' les deux dernières saisons, 'c' la saison en cours, 'p' la précédente, 'aAAAA' une saison plus ancienne, 'T' toutes les saisons gardées.
 // Une saison ancienne compte les matchs du joueur où qu'il ait joué cette année-là ; il est comparé aux joueurs du groupe sur cette même saison.
-let PERI = '2';
+// Période à l'ouverture, choisie à la lecture de la sauvegarde : la saison en cours dès que le championnat a joué assez de journées, les deux dernières saisons avant.
+let PERI = C.pdef === 'c' ? 'c' : '2';
 const ANS = C.ans || [], Z0 = C.rk.map(() => 0), anY = () => +PERI.slice(1), anE = p => (p[23] || []).find(x => x[0] === anY()), anL = () => (ANS.find(a => a[0] === anY()) || [0, PERI.slice(1)])[1], NSAIS = ANS.length + 2;
 const tout = p => p._T || (p._T = (p[23] || []).reduce((a, x) => a.map((v, i) => v + x[4][i]), p[17]));
 const R = p => PERI === 'c' ? p[20] || p[17] : PERI === 'p' ? p[21] || p[17] : PERI === 'T' ? tout(p) : PERI[0] === 'a' ? (anE(p) || [0, '', 0, 0, Z0])[4] : p[17], MIN = p => R(p)[0];
@@ -533,7 +534,7 @@ const EURV = new Set(P.filter(p => EUR.has(p[15])).map(p => p[15])).size >= 8;
 if (EURV) GRP.push(['eur', 'Ma coupe continentale', p => EUR.has(p[15])]);
 let grp = EURV ? 'eur' : 'viv';
 // adresse directe : « ?g=lig&per=c » choisit le groupe de comparaison et la période à l'ouverture
-{ const q_ = new URLSearchParams(location.search), g_ = q_.get('g'), pe = q_.get('per'); if (g_ && (GRP.some(x => x[0] === g_) || (/^L\d+$/.test(g_) && C.ligs[+g_.slice(1)]))) grp = g_; if (P[0] && P[0][21] && (pe === 'c' || pe === 'p' || (pe === 'T' && ANS.length) || (/^a\d{4}$/.test(pe || '') && ANS.some(a => a[0] === +pe.slice(1))))) PERI = pe }
+{ const q_ = new URLSearchParams(location.search), g_ = q_.get('g'), pe = q_.get('per'); if (g_ && (GRP.some(x => x[0] === g_) || (/^L\d+$/.test(g_) && C.ligs[+g_.slice(1)]))) grp = g_; if (P[0] && P[0][21] && (pe === '2' || pe === 'c' || pe === 'p' || (pe === 'T' && ANS.length) || (/^a\d{4}$/.test(pe || '') && ANS.some(a => a[0] === +pe.slice(1))))) PERI = pe }
 const pred = k => k[0] === 'L' ? (i => p => p[18][11] === i)(+k.slice(1)) : GRP.find(g => g[0] === k)[2];
 let cache = {};
 // barème entre championnats : un groupe qui mêle plusieurs championnats compare des stats ramenées au niveau du tien.
@@ -1077,7 +1078,7 @@ NV.methode = () => {
       A('Réserve, jeunes et joueurs créés par le jeu', `Le tableau ne lit que les équipes premières. Un joueur de réserve ou de jeunes n'a pas de fiche, et les joueurs créés par le jeu n'en ont une que s'ils ont assez joué en équipe première.`,
         `Aucun potentiel n'est lu : le tableau ne dit pas ce qu'un jeune deviendra, seulement ce qu'il a fait.`),
       A('Tout début de partie', `Tant que personne n'a joué dans ton championnat, il n'y a pas de stats, donc pas de notes. Relance le tableau après quelques journées.`,
-        `Le seuil de minutes suit le calendrier de ton championnat : ${nf(RMIN())} minutes aujourd'hui. Si la saison précédente est encore détaillée dans la sauvegarde, elle compte aussi.${ANS.length ? ` Le menu Période propose aussi les ${ANS.length} saisons plus anciennes que la sauvegarde garde en détail, et le cumul de toutes. Une saison ancienne compte les matchs du joueur où qu'il ait joué cette année-là ; le barème entre championnats, mesuré sur les deux dernières saisons, ne s'y applique pas.` : ''}`),
+        `Le seuil de minutes suit le calendrier de ton championnat : ${nf(RMIN())} minutes aujourd'hui. ${C.pdef && P[0] && P[0][21] ? `À l'ouverture, le tableau choisit la période tout seul : la saison en cours dès que ton championnat a joué ${C.bascule} journées (${C.nchp} aujourd'hui), les deux dernières saisons avant. Le menu Période permet d'en changer.` : `Si la saison précédente est encore détaillée dans la sauvegarde, elle compte aussi.`}${ANS.length ? ` Le menu Période propose aussi les ${ANS.length} saisons plus anciennes que la sauvegarde garde en détail, et le cumul de toutes. Une saison ancienne compte les matchs du joueur où qu'il ait joué cette année-là ; le barème entre championnats, mesuré sur les deux dernières saisons, ne s'y applique pas.` : ''}`),
       A('Les matchs que le jeu efface', `Le jeu ne garde le détail joueur par joueur que pour les derniers matchs. Le tableau le range dans un stock et va le chercher dans tes sauvegardes plus anciennes de la saison : ne les supprime pas.`),
       A('Sources et données', `La sauvegarde est lue sur une copie avec fmsave, un logiciel libre de Randal S. Olson (licence MIT). Ta partie n'est jamais modifiée et rien n'est envoyé sur internet. Le jeu enregistre ses montants en livres : ils sont affichés en euros.`),
       A('Les logos', `Ils viennent du pack installé sur ton ordinateur et ne sont pas distribués avec l'outil. Sans pack, le tableau affiche des initiales. Projet de passionnés, sans lien avec l'éditeur du jeu.`)].join('')}</section>`;

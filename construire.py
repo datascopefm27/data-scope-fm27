@@ -237,6 +237,8 @@ for a, b in zip(reversed(chp[:-1]), reversed(chp[1:])):          # treve de plus
     DEBUT = a
 DEBUT = str(jour(DEBUT) - dt.timedelta(days=30)); FIN = str(jour(DEBUT) + dt.timedelta(days=365))
 ok = lambda r: DEBUT <= r['date'] < FIN
+NCHP = sum(1 for r in joues if ok(r) and r['competition_id'] == LIGUE)          # journees de championnat deja jouees par mon club cette saison
+BASCULE = 10                                                                   # a partir de la, la saison en cours suffit pour ouvrir le tableau dessus
 MESCOMPS = sorted({r['competition_id'] for r in fx0 if miens(r) and ok(r) and officielle(r['competition_id'])}, key=lambda c: c != LIGUE)
 
 # ---- stock permanent : le jeu efface le detail des joueurs des matchs anciens, le stock le garde d'une lecture a l'autre.
@@ -1235,7 +1237,7 @@ for u in {UID} | {str(t[2]) for a_ in advx.values() for t in a_['t']} | {str(m['
 an = int(JOUR[:4]); y1 = an if JOUR[5:7] <= '06' else an + 1
 if not any(p[7] == str(y1) for p in pool): y1 = an
 D = {'cfg': {'club': NOM, 'uid': UID, 'jour': JOUR, 'comps': [[g, LIB[g][1], LIB[g][0]] for g in GR], 'y1': str(y1), 'y2': str(y1 + 1), 'pmin': POOLMIN, 'pmax': max(POOLMIN + 300, round(MX * 1.2 / 100) * 100),
-             'rmin': REFMIN, 'nviv': len(VIVIER), 'tac': TACTXT, 'per': PER, 'cor': COR, 'efx': EFX, 'maforce': round(MAFORCE), 'rminc': RMIN_C, 'rminp': RMIN_P if DEUX else None, 'ans': ANSI, 'nmouv': NBMOUV, 'saison': (lambda d0: str(d0.year) if d0.month <= 4 else '%d-%02d' % (d0.year, (d0.year + 1) % 100))(jour(DEBUT) + dt.timedelta(days=30)), 'rk': RK, 'ligs': LIGINFO, 'lig': LI.get(LIGUE, -1), 'eur': EUR, 'form': dsn, 'slots': SLOTS, 'posj': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSJ.items() if u in G and P[u]['club_uid'] == UID},
+             'rmin': REFMIN, 'nviv': len(VIVIER), 'tac': TACTXT, 'per': PER, 'cor': COR, 'efx': EFX, 'maforce': round(MAFORCE), 'rminc': RMIN_C, 'rminp': RMIN_P if DEUX else None, 'ans': ANSI, 'pdef': 'c' if DEUX and NCHP >= BASCULE else '2', 'nchp': NCHP, 'bascule': BASCULE, 'nmouv': NBMOUV, 'saison': (lambda d0: str(d0.year) if d0.month <= 4 else '%d-%02d' % (d0.year, (d0.year + 1) % 100))(jour(DEBUT) + dt.timedelta(days=30)), 'rk': RK, 'ligs': LIGINFO, 'lig': LI.get(LIGUE, -1), 'eur': EUR, 'form': dsn, 'slots': SLOTS, 'posj': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSJ.items() if u in G and P[u]['club_uid'] == UID},
              'posr': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSR.items() if u in G and P[u]['club_uid'] == UID}, 'nrec': len(_dj)}, 'colE': colE, 'dsr': dsr,
      'all': [], 'pl': [], 'g': None, 'col': col, 'colx': colx, 'cor': ccor, 'teams': cteams, 'verdict': verdict, 'prog': None, 'nref': 0, 'k': [],
      'gk': {g: [GN[g], len(REFP[g]), [[m[0], m[2], m[3]] for m in M[g]]] for g in GN}, 'om': om, 'pool': pool, 'sq': sq, 'sqk': sqk, 'xy': xy, 'dsn': dsn, 'forme': forme, 'fm': fm,
