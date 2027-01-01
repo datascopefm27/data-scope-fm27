@@ -984,19 +984,19 @@ def collectif(MOIK, LL):
     AA = LL
     col, colx, cteams, ccor = [], {'n': len(LL), 'N': len(AA), 'intro': '', 'phrase': '', 'pri': [], 'cor': ''}, [], []
     if MOIK in XE:
-        me = XE[MOIK]; e_ = lambda n: '1er' if n == 1 else '%de' % n; faibles = []; forts = []
+        me = XE[MOIK]; e_ = lambda n: '1er' if n == 1 else '%de' % n; faibles = []; forts = []; lienp = {}; _pm = [XE[k]['pts'] / XE[k]['m'] for k in AA]
         for ph, l, fn, hi, d, u in RCOL:
             v = fn(me); rk = lambda S: 1 + sum((fn(XE[k]) > v + 1e-9) if hi else (fn(XE[k]) < v - 1e-9) for k in S)
             ml = st.mean(fn(XE[k]) for k in LL); col.append([ph, l, round(v, d), round(ml, d), rk(LL), rk(AA), d, u, round(st.mean(fn(XE[k]) for k in AA), d)])
             (faibles if col[-1][4] / len(LL) >= .6 else forts if col[-1][4] / len(LL) <= .25 else []).append(col[-1])
+            _xs = [fn(XE[k]) for k in AA]
+            if len(AA) >= 12 and len(set(_xs)) > 1 and len(set(_pm)) > 1: lienp[l] = st.correlation(_xs, _pm) * (1 if hi else -1)
         cteams = [[NOM if k == MOIK else XN[k], round(XE[k]['f_expected_goals'] / XE[k]['m'], 2), round(XE[k]['a_expected_goals'] / XE[k]['m'], 2), XE[k]['pts'], XE[k]['gf'], XE[k]['ga'],
                    round(XE[k]['f_expected_goals'], 1), round(XE[k]['a_expected_goals'], 1), XU.get(k, '')] for k in LL]
         txt = lambda c: '%s%s' % (fr(c[2], c[6]), c[7])
         colx['intro'] = 'Rang parmi les %d équipes de ton championnat, sur les matchs de championnat joués depuis le début de la saison.' % len(LL)
-        colx['pri'] = ['<b>%s.</b> %s par match, %s sur %d du championnat, où la moyenne est de %s%s.' % (c[1], txt(c), e_(c[4]), len(LL), fr(c[3], c[6]), c[7])
-                       for c in sorted(faibles, key=lambda c: -c[4])[:4]]
         ph_ = []
-        if forts: b = min(forts, key=lambda c: (c[4], c[5])); ph_.append('<b>Ton point fort : %s.</b> %s par match, %s sur %d du championnat.' % (b[1].lower(), txt(b), e_(b[4]), len(LL)))
+        if forts: b = min(forts, key=lambda c: (c[4], c[5])); ph_.append('<b>Ton point fort : %s.</b> %s par match, %s sur %d du championnat.' % (b[1][:1].lower() + b[1][1:], txt(b), e_(b[4]), len(LL)))
         d_ = me['ga'] - me['a_expected_goals']
         if d_ <= -2: ph_.append('Tu as encaissé %d buts pour %s xG concédés : attends-toi à en prendre un peu plus.' % (me['ga'], fr(me['a_expected_goals'], 1)))
         if d_ >= 2: ph_.append('Tu as encaissé %d buts pour %s xG concédés : tu en prends plus que tes adversaires n\'en méritent.' % (me['ga'], fr(me['a_expected_goals'], 1)))
@@ -1009,7 +1009,12 @@ def collectif(MOIK, LL):
                          ("Passes vers l'avant", 'progressive_passes'), ('Centres tentés', 'crosses_attempted'), ('Tacles réussis', 'tackles_completed'), ('Têtes gagnées', 'headers_won')):
                 xs = [(XE[k]['f_' + q] - XE[k]['a_' + q]) / XE[k]['m'] for k in AA]; ys = [XE[k]['pts'] / XE[k]['m'] for k in AA]
                 if len(set(xs)) > 1 and len(set(ys)) > 1: ccor.append([l, round(st.correlation(xs, ys), 2)])
-            ccor.sort(key=lambda x: -x[1]); colx['cor'] = 'Les %d équipes de ton championnat. Proche de 1 : lien fort. Proche de 0 : aucun lien. Avec peu de matchs joués, ces liens bougent beaucoup.' % len(AA)
+            ccor.sort(key=lambda x: -x[1]); colx['cor'] = 'Les %d équipes de ton championnat. Proche de 1 : lien fort. Proche de 0 : aucun lien. Avec peu de matchs joués, ces liens bougent beaucoup. Une stat au lien négatif n\'est pas proposée parmi les points à améliorer.' % len(AA)
+        # a ameliorer : un mauvais rang ne suffit pas. Si, dans ce championnat, etre meilleur sur une stat va avec moins de points (lien negatif), on ne la propose pas.
+        _neg = {l for l, r in ccor if r < 0} | {l for l, r in lienp.items() if r < 0}; colx['ecartes'] = [c[1] for c in sorted(faibles, key=lambda c: -c[4]) if c[1] in _neg]
+        faibles = [c for c in faibles if c[1] not in _neg]
+        colx['pri'] = ['<b>%s.</b> %s par match, %s sur %d du championnat, où la moyenne est de %s%s.' % (c[1], txt(c), e_(c[4]), len(LL), fr(c[3], c[6]), c[7])
+                       for c in sorted(faibles, key=lambda c: -c[4])[:4]]
         colx['forts'] = [[c[1], txt(c), c[4]] for c in sorted(forts, key=lambda c: (c[4], c[5]))[:3]]; colx['faibles'] = [[c[1], txt(c), c[4]] for c in sorted(faibles, key=lambda c: -c[4])[:3]]
     return col, colx, cteams, ccor
 
@@ -1035,7 +1040,7 @@ ROLE = {'Goalkeeper': 'Gardien', 'Ball-Playing Goalkeeper': 'Gardien relanceur',
         'Central Midfielder': 'Milieu central', 'Box-to-Box Midfielder': 'Milieu relayeur', 'Pressing Central Midfielder': 'Milieu central au pressing', 'Screening Central Midfielder': 'Milieu central sentinelle',
         'Advanced Playmaker': 'Meneur de jeu avancé', 'Midfield Playmaker': 'Meneur de jeu', 'Channel Midfielder': 'Milieu de couloir', 'Wide Central Midfielder': 'Milieu central excentré',
         'Attacking Midfielder': 'Milieu offensif', 'Free Role': 'Électron libre', 'Second Striker': 'Deuxième attaquant', 'Tracking Attacking Midfielder': 'Milieu offensif qui défend',
-        'Winger': 'Ailier', 'Inside Forward': 'Attaquant intérieur', 'Inside Winger': 'Ailier intérieur', 'Wide Forward': 'Attaquant excentré', 'Playmaking Winger': 'Ailier meneur de jeu',
+        'Winger': 'Ailier', 'Inside Forward': 'Attaquant intérieur', 'Inside Winger': 'Ailier intérieur', 'Inverted Winger': 'Ailier inversé', 'Wide Forward': 'Attaquant excentré', 'Playmaking Winger': 'Ailier meneur de jeu',
         'Wide Midfielder': 'Milieu excentré', 'Tracking Winger': 'Ailier qui défend', 'Wide Outlet Winger': 'Ailier de contre',
         'Centre Forward': 'Avant-centre', 'Channel Forward': 'Attaquant de couloir', 'Deep-Lying Forward': 'Attaquant en retrait', 'Target Forward': 'Pivot', 'Poacher': 'Renard des surfaces',
         'False Nine': 'Faux neuf', 'Tracking Centre Forward': 'Avant-centre qui défend', 'Central Outlet Centre Forward': 'Avant-centre de contre', 'Splitting Outlet Centre Forward': 'Avant-centre de contre excentré'}
@@ -1109,16 +1114,27 @@ print('Tactique :', TACTXT or 'non lue')
 import html as _h
 E = _h.escape; li = lambda L: ''.join('<li>%s</li>' % x for x in L) or '<li>Rien de net pour l\'instant.</li>'
 mc = lambda o: (lambda v: round(st.mean(v)) if v else None)([x for x in o if x is not None])
+_acc = lambda n, mot: '%d %s%s' % (n, mot, 's' if n > 1 else '')          # accord : 1 défaite, 2 défaites
 rang0, pts0, _, _ = classement(demain); V_, N_, D_ = (sum(1 for m in MT if (m['gf'] > m['ga']) == a and (m['gf'] == m['ga']) == b) for a, b in ((True, False), (False, True), (False, False)))
-v1 = '<h2>Où en est ton équipe</h2><div class="kpi"><b>%s</b><p>du championnat avec %d points. Toutes compétitions : %d victoires, %d nuls, %d défaites en %d matchs officiels.</p></div>' % (
-    '–' if rang0 is None else '1er' if rang0 == 1 else '%de' % rang0, pts0, V_, N_, D_, len(MT))
+v1 = '<h2>Où en est ton équipe</h2><div class="kpi"><b>%s</b><p>du championnat avec %d points. Toutes compétitions : %s, %s, %s en %d match%s.</p></div>' % (
+    '–' if rang0 is None else '1er' if rang0 == 1 else '%de' % rang0, pts0, _acc(V_, 'victoire'), _acc(N_, 'nul'), _acc(D_, 'défaite'), len(MT), ' officiel' if len(MT) < 2 else 's officiels')
 v1 += '<h3>Ce que ton équipe fait bien</h3><ul class="v-ok">%s</ul><h3>Ce qui la freine</h3><ul class="v-ko">%s</ul>' % (
     li('<b>%s</b> : %s par match, %s du championnat' % (E(a), b, '1er' if c == 1 else '%de' % c) for a, b, c in colx.get('forts', [])),
     li('<b>%s</b> : %s par match, %s sur %d' % (E(a), b, '%de' % c, len(LL)) for a, b, c in colx.get('faibles', [])))
 if colx['phrase']: v1 += '<p>%s</p>' % colx['phrase']
-niv = sorted(((g, round(st.mean(x for x in (mc(MOI[u][0]) for u in onze if G[u] == g and u in MOI) if x is not None))) for g in GN
-              if any(G[u] == g and u in MOI and mc(MOI[u][0]) is not None for u in onze)), key=lambda x: x[1])
-v2 = ('<h2>Ta tactique et ton effectif</h2><p><b>%s.</b> Rôles lus dans la sauvegarde : %s.</p>' % (E(TACTXT), E(' ; '.join(dsr[g][0] for g in GN if g in dsr and dsr[g][1] or g in dsr and not dsr[g][0].startswith('aucun')))) if TACTXT else '<h2>Ton effectif</h2>') + '<p class="mut">Niveau de tes titulaires à chaque poste : la moyenne de leurs centiles, face aux joueurs du même poste des championnats jouables.</p>'
+_jr = lambda x: int(x + .5)          # arrondi de la page (Math.round), pas celui de Python
+def note_ds(c, g):          # note DS d'un joueur : moyenne de ses centiles, une stat demandee par un role de la tactique comptant double
+    s = n = 0
+    for v, m in zip(c, M[g]):
+        if v is not None: k = dsr.get(g, ['', {}])[1].get(m[0].replace('- ', ''), 1); s += v * k; n += k
+    return _jr(s / n) if n else None
+niv = []
+for g in GN:
+    if g not in dsn: continue
+    T_ = sorted((q for q in om if q[1] == g), key=lambda q: (-q[6], -q[2]))[:dsn[g]]
+    if T_: niv.append((g, _jr(sum(note_ds(q[7], g) or 0 for q in T_) / len(T_))))
+niv.sort(key=lambda x: x[1])
+v2 = ('<h2>Ta tactique et ton effectif</h2><p><b>%s.</b> Rôles lus dans la sauvegarde : %s.</p>' % (E(TACTXT), E(' ; '.join(dsr[g][0] for g in GN if g in dsr and dsr[g][1] or g in dsr and not dsr[g][0].startswith('aucun')))) if TACTXT else '<h2>Ton effectif</h2>') + '<p class="mut">Niveau de tes titulaires à chaque poste, le même que dans Choix du DS : la moyenne de leurs centiles, une stat demandée par un rôle comptant double.</p>'
 v2 += ''.join('<div class="tr"><span class="nm">%s</span><span class="br"><i style="width:%d%%"></i></span><b>%d</b></div>' % (GN[g], x, x) for g, x in reversed(niv))
 enf = sorted((u for u in mes if TOT[u]['minutes'] >= POOLMIN and TOT[u]['notes']), key=lambda u: -note(u))[:3]
 v2 += '<h3>Tes hommes forts</h3><ul class="v-ok">%s</ul>' % li('<b>%s</b> : %s de note moyenne en %d minutes' % (E(P[u]['name']), fr(note(u), 2), TOT[u]['minutes']) for u in enf)
@@ -1127,15 +1143,15 @@ v2 += '<h3>À surveiller</h3><ul class="v-ko">%s</ul>' % li(alerte)
 v3 = '<h2>Ce que disent les chiffres pour la suite</h2>'
 if niv:
     g0 = niv[0][0]; plaf = max(1.0, 1.3 * max([f(P[u]['transfer_value']) * RR / 1e6 for u in mes if P[u]['transfer_value_state'] == 'ok'] or [1]))
-    cand = sorted((p for p in pool if p[10] == g0 and p[15] != UID and not p[8] and 21 <= p[3] <= 29 and p[5] is not None and p[5] <= plaf and p[12] >= REFMIN and mc(p[14]) is not None), key=lambda p: -mc(p[14]))[:3]
-    v3 += '<h3>Le poste à renforcer : %s</h3><p>C\'est ton poste le plus faible (%d sur 100). Trois profils de 21 à 29 ans, à moins de %s M€, soit environ la valeur de ton joueur le plus cher :</p><ul>%s</ul>' % (
-        GN[g0].lower(), niv[0][1], fr(plaf, 1), li('<b>%s</b>, %s, %d ans, %s M€ : %d de moyenne' % (E(p[1]), E(p[2]), p[3], fr(p[5], 1), mc(p[14])) for p in cand))
+    cand = sorted((p for p in pool if p[10] == g0 and p[15] != UID and not p[8] and 21 <= p[3] <= 29 and p[5] is not None and p[5] <= plaf and p[12] >= REFMIN and note_ds(p[14], g0) is not None), key=lambda p: -note_ds(p[14], g0))[:3]
+    v3 += '<h3>Le poste à renforcer : %s</h3><p>C\'est le poste de ta tactique au niveau le plus bas (%d sur 100). Trois profils de 21 à 29 ans, à moins de %s M€, soit environ la valeur de ton joueur le plus cher :</p><ul>%s</ul>' % (
+        GN[g0].lower(), niv[0][1], fr(plaf, 1), li('<b>%s</b>, %s, %d ans, %s M€ : note DS de %d' % (E(p[1]), E(p[2]), p[3], fr(p[5], 1), note_ds(p[14], g0)) for p in cand))
 if prochains:
     t_ = next((a for a in advt if a[0] == prochains[0][1]), None)
     if t_:
         w = sorted((x for x in zip(t_[8], [s_[0] for s_ in S14], t_[7]) if x[0]), key=lambda x: -x[0])[:2]
         v3 += '<h3>Prochain adversaire : %s</h3><p>%s du championnat. Ses deux points les plus faibles :</p><ul>%s</ul>' % (E(t_[1]), '1er' if t_[3] == 1 else '%de' % t_[3], li('<b>%s</b> : %de sur %d' % (E(l), r_, len(advt)) for r_, l, _ in w))
-v3 += ('<h3>Méthode et limites</h3><p class="mut">Tout vient de ta sauvegarde au %s/%s/%s, Un centile de 85 veut dire meilleur que 85 %% des joueurs du même poste dans les %d championnats '
+v3 += ('<h3>Méthode et limites</h3><p class="mut">Tout vient de ta sauvegarde au %s/%s/%s. Un centile de 85 veut dire meilleur que 85 %% des joueurs du même poste dans les %d championnats '
        'jouables de la sauvegarde, %s. %s Les phrases de cette page sont produites par des règles fixes à partir des chiffres : ce sont des constats, pas des avis. '
        'Avec peu de matchs joués, les classements bougent vite.</p>') % (JOUR[8:], JOUR[5:7], JOUR[:4], len(VIVIER), PER, COR)
 verdict = [v1, v2, v3]
@@ -1237,7 +1253,7 @@ for u in {UID} | {str(t[2]) for a_ in advx.values() for t in a_['t']} | {str(m['
 an = int(JOUR[:4]); y1 = an if JOUR[5:7] <= '06' else an + 1
 if not any(p[7] == str(y1) for p in pool): y1 = an
 D = {'cfg': {'club': NOM, 'uid': UID, 'jour': JOUR, 'comps': [[g, LIB[g][1], LIB[g][0]] for g in GR], 'y1': str(y1), 'y2': str(y1 + 1), 'pmin': POOLMIN, 'pmax': max(POOLMIN + 300, round(MX * 1.2 / 100) * 100),
-             'rmin': REFMIN, 'nviv': len(VIVIER), 'tac': TACTXT, 'per': PER, 'cor': COR, 'efx': EFX, 'maforce': round(MAFORCE), 'rminc': RMIN_C, 'rminp': RMIN_P if DEUX else None, 'ans': ANSI, 'pdef': 'c' if DEUX and NCHP >= BASCULE else '2', 'nchp': NCHP, 'bascule': BASCULE, 'nmouv': NBMOUV, 'saison': (lambda d0: str(d0.year) if d0.month <= 4 else '%d-%02d' % (d0.year, (d0.year + 1) % 100))(jour(DEBUT) + dt.timedelta(days=30)), 'rk': RK, 'ligs': LIGINFO, 'lig': LI.get(LIGUE, -1), 'eur': EUR, 'form': dsn, 'slots': SLOTS, 'posj': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSJ.items() if u in G and P[u]['club_uid'] == UID},
+             'rmin': REFMIN, 'nviv': len(VIVIER), 'tac': TACTXT, 'per': PER, 'cor': COR, 'efx': EFX, 'maforce': round(MAFORCE), 'rminc': RMIN_C, 'rminp': RMIN_P if DEUX else None, 'ans': ANSI, 'pdef': 'c' if DEUX and NCHP >= BASCULE else '2', 'nchp': NCHP, 'bascule': BASCULE, 'nmouv': NBMOUV, 'nav': 1 if sys.platform == 'emscripten' else 0, 'saison': (lambda d0: str(d0.year) if d0.month <= 4 else '%d-%02d' % (d0.year, (d0.year + 1) % 100))(jour(DEBUT) + dt.timedelta(days=30)), 'rk': RK, 'ligs': LIGINFO, 'lig': LI.get(LIGUE, -1), 'eur': EUR, 'form': dsn, 'slots': SLOTS, 'posj': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSJ.items() if u in G and P[u]['club_uid'] == UID},
              'posr': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSR.items() if u in G and P[u]['club_uid'] == UID}, 'nrec': len(_dj)}, 'colE': colE, 'dsr': dsr,
      'all': [], 'pl': [], 'g': None, 'col': col, 'colx': colx, 'cor': ccor, 'teams': cteams, 'verdict': verdict, 'prog': None, 'nref': 0, 'k': [],
      'gk': {g: [GN[g], len(REFP[g]), [[m[0], m[2], m[3]] for m in M[g]]] for g in GN}, 'om': om, 'pool': pool, 'sq': sq, 'sqk': sqk, 'xy': xy, 'dsn': dsn, 'forme': forme, 'fm': fm,
