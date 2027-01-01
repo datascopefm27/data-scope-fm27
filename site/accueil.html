@@ -33,7 +33,7 @@ h1 em{font-style:normal;color:var(--vert)}
 .zone.survol{border-color:var(--vert);background:#11241b;transform:scale(1.01)}
 .zone svg{width:32px;height:32px;stroke:var(--vert);fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;animation:flotte 2.6s ease-in-out infinite}
 .zone strong{font-family:var(--tit);font-weight:600;font-size:20px}
-.zone span{color:var(--mut);font-size:14px}
+.zone span{color:var(--mut);font-size:14px}.zone span a{color:var(--vert)}
 button,.bouton{font:inherit;font-weight:700;color:#04140b;background:var(--vert);border:0;border-radius:10px;padding:10px 20px;cursor:pointer}
 button:hover,.bouton:hover{filter:brightness(1.08)}
 button.second{background:transparent;color:var(--ink);border:1px solid var(--line);font-weight:600}
@@ -98,7 +98,7 @@ code{background:#0d111a;border:1px solid var(--line);border-radius:6px;padding:1
       <div class="zone" id="zone">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 001 1h14a1 1 0 001-1v-3"/></svg>
         <strong>Glisse ta sauvegarde ici</strong>
-        <span>Partie en cours de saison, avec quelques journées de championnat déjà jouées</span>
+        <span id="zone-txt">Partie en cours de saison, avec quelques journées de championnat déjà jouées</span>
         <button id="choisir">Choisir ma sauvegarde</button>
         <input id="fichier" type="file" accept=".fm" hidden>
       </div>
@@ -285,8 +285,14 @@ for (const ev of ['dragleave', 'drop']) zone.addEventListener(ev, e => { e.preve
 zone.addEventListener('drop', async e => { const f = e.dataTransfer.files[0], it = e.dataTransfer.items && e.dataTransfer.items[0]; let h = null;
   try { if (it && it.getAsFileSystemHandle) h = await it.getAsFileSystemHandle() } catch (x) {} lancer(f, h && h.kind === 'file' ? h : null) });
 addEventListener('dragover', e => e.preventDefault()); addEventListener('drop', e => e.preventDefault());
-$('choisir').onclick = async () => { if (!window.showOpenFilePicker) { $('fichier').click(); return }
-  try { const [h] = await showOpenFilePicker({types: [{description: 'Sauvegarde Football Manager', accept: {'application/octet-stream': ['.fm']}}]}); lancer(await h.getFile(), h) } catch (x) { if (x && x.name !== 'AbortError') $('fichier').click() } };
+// La fenêtre de Chrome et d'Edge qui retient le fichier (pour le relire d'un clic) refuse certains dossiers : sur Mac, ~/Library, où Football Manager range ses sauvegardes ;
+// sous Linux, ~/.local/share, où Steam range les siennes. Elle ne sert donc que sous Windows, où le dossier des sauvegardes est permis ; ailleurs, la fenêtre classique.
+// Si elle se ferme sans fichier, on propose la fenêtre classique. Le glisser-déposer, lui, n'est soumis à aucune de ces interdictions.
+const durable = () => !!window.showOpenFilePicker && /^win/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '');
+$('choisir').onclick = async () => { if (!durable()) { $('fichier').click(); return }
+  try { const [h] = await showOpenFilePicker({types: [{description: 'Sauvegarde Football Manager', accept: {'application/octet-stream': ['.fm']}}]}); lancer(await h.getFile(), h) }
+  catch (x) { if (x && x.name !== 'AbortError') { $('fichier').click(); return }
+    $('zone-txt').innerHTML = 'Le navigateur refuse ce dossier ? Glisse le fichier ici, ou <a href="#" id="classique">ouvre la fenêtre classique</a>.'; $('classique').onclick = e => { e.preventDefault(); $('fichier').click() } } };
 $('fichier').addEventListener('change', e => lancer(e.target.files[0], null));
 $('ouvrir').onclick = () => { if (page) afficher(page) };
 $('garder').onclick = () => { if (!page) return; const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([page], {type: 'text/html'})); a.download = 'data-scope.html'; a.click() };
@@ -302,7 +308,7 @@ $('relire').onclick = async () => { if (!(await relire())) alert('Le navigateur 
   if (sauve && sauve.html && !q.has('accueil') && !q.has('maj')) { compter('/tableau'); afficher(sauve.html); return }
   compter('/');
   if (sauve && sauve.html) { page = sauve.html; const d = new Date(sauve.quand); $('reprise').hidden = false; $('rouvrir').onclick = () => afficher(sauve.html);
-    $('reprise-txt').textContent = q.has('maj') ? 'Pour mettre à jour : sauvegarde dans le jeu, puis relis le fichier.' : 'Dernier tableau : ' + (sauve.nom || 'sauvegarde') + ', construit le ' + d.toLocaleDateString('fr-FR') + ' à ' + d.toLocaleTimeString('fr-FR', {hour: '2-digit', minute: '2-digit'}) + '.' }
+    $('reprise-txt').textContent = q.has('maj') ? 'Pour mettre à jour : sauvegarde dans le jeu, puis ' + (poignee ? 'relis le fichier.' : 'redépose le fichier ici.') : 'Dernier tableau : ' + (sauve.nom || 'sauvegarde') + ', construit le ' + d.toLocaleDateString('fr-FR') + ' à ' + d.toLocaleTimeString('fr-FR', {hour: '2-digit', minute: '2-digit'}) + '.' }
   if (q.has('maj') && poignee && poignee.queryPermission) { try { if ((await poignee.queryPermission({mode: 'read'})) === 'granted') { lancer(await poignee.getFile(), poignee); return } } catch (x) {} }
   if (poignee) { $('reprise').hidden = false; $('relire').hidden = false; $('relire').title = 'Relire ' + (poignee.name || 'ma sauvegarde'); $('relire').textContent = sauve ? 'Relire la save' : $('relire').title; if (sauve) $('rouvrir').textContent = 'Rouvrir le tableau'; else $('rouvrir').hidden = true }
 })();
