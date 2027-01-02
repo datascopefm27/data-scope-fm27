@@ -160,7 +160,18 @@ else:
 jour = dt.date.fromisoformat
 
 # ====================================================================== 1. le club, son championnat, ses competitions
-moi = lire('clubs', '--managed-club')[0]; UID = str(moi['uid'])
+# Une partie en ligne a plusieurs entraineurs humains, donc plusieurs clubs, et le tableau n'en analyse qu'un. Sans choix (--club UID), la lecture s'arrete
+# en donnant la liste : le site pose alors la question et relance avec le club choisi. Pour le lecteur, « --managed-club » designe TOUS les clubs des humains :
+# on lit donc toujours avec « --club UID », sinon les matchs et les joueurs de plusieurs clubs se melangent.
+_hum = lire('managed-clubs', '--all'); _choix = arg('--club'); _pref = arg('--club-prefere')          # --club-prefere : le club choisi la derniere fois, repris seulement s'il est bien dans cette partie
+if _choix: UID = str(_choix)
+elif _pref and str(_pref) in {str(x['club_uid']) for x in _hum}: UID = str(_pref)
+elif len({str(x['club_uid']) for x in _hum}) > 1:
+    sys.exit('CHOIX_CLUB ' + json.dumps([[str(x['club_uid']), x.get('club_short_name') or x.get('club_name') or '?', x.get('manager_name') or ''] for x in _hum], ensure_ascii=False))
+elif _hum: UID = str(_hum[0]['club_uid'])
+else: sys.exit("Cette sauvegarde n'a aucun club dirigé par un entraîneur humain : le tableau a besoin d'un club à analyser.")
+CLUB = ('--club', UID)
+moi = lire('clubs', *CLUB)[0]
 EQUIPE = next(t['team_id'] for t in (moi['teams'] if isinstance(moi['teams'], list) else json.loads(moi['teams'])) if t['slot'] == 0)
 # ---- noms de clubs courts : quand la base n'a pas de nom court, on retire les mots de statut (Football Club, Spor Kulübü, Association Sportive...)
 _NC_EX = {'Futbol Club Barcelona': 'Barcelone', 'RasenBallsport Leipzig': 'RB Leipzig', 'Real Club Deportivo Espanyol de Barcelona': 'Espanyol', 'Association Sportive de Saint-Étienne Loire': 'Saint-Étienne', 'Juventus FC': 'Juventus',
@@ -231,7 +242,7 @@ DBID = {c['id']: c['database_id'] for c in lire('competitions', '--all')}
 NATDB = {r['nation_id']: r['database_id'] for r in lire('nations', '--all', fmt='csv')}
 officielle = lambda cid: cid == LIGUE or cid in COUPES
 
-fx0 = lire('fixtures', '--managed-club'); tm0 = lire('team-match-stats', '--managed-club'); pm0 = lire('player-match-stats', '--managed-club', facultatif=True)
+fx0 = lire('fixtures', *CLUB); tm0 = lire('team-match-stats', *CLUB); pm0 = lire('player-match-stats', *CLUB, facultatif=True)
 miens = lambda r: EQUIPE in (r['home_team_id'], r['away_team_id'])
 joues = sorted((r for r in fx0 if miens(r) and r['played'] and r['date'] <= JOUR and officielle(r['competition_id'])), key=lambda r: r['date'])
 chp = [r['date'] for r in joues if r['competition_id'] == LIGUE] or [r['date'] for r in joues] or [JOUR]
@@ -307,7 +318,7 @@ def anciennes():
     vieille = os.path.join(TRAVAIL, 'ancienne.fm')
     def lit(table):
         o = os.path.join(TRAVAIL, 'a-' + table + '.json')
-        q = subprocess.run([FM, 'export', vieille, table, '--managed-club', '--format', 'json', '-o', o], capture_output=True, text=True, encoding='utf-8', errors='replace')
+        q = subprocess.run([FM, 'export', vieille, table, *CLUB, '--format', 'json', '-o', o], capture_output=True, text=True, encoding='utf-8', errors='replace')
         return json.load(open(o, encoding='utf-8-sig')) if q.returncode == 0 else []
     for d, x, cle in sorted(cand)[:6]:
         print('  ancienne sauvegarde du', d, ':', os.path.basename(x)); shutil.copy2(x, vieille)
@@ -340,9 +351,9 @@ LIB = {'L': ('Championnat', 'CHP'), 'C': ('Coupes nationales', 'COUPE'), 'E': ('
 GR = [g for g in 'LCE' if g in GROUPE.values()]
 print(f'Club : {NOM} | date du jeu : {JOUR} | saison depuis le {DEBUT} | competitions : {GROUPE}')
 # deux lectures faites des maintenant : chacune rouvre une grosse section de la sauvegarde, autant que ce soit avant que les tables de joueurs n'occupent la memoire
-try: TT0 = lire('tactics', '--managed-club')
+try: TT0 = lire('tactics', *CLUB)
 except SystemExit: TT0 = None
-MESJ = lire('players', '--managed-club', fmt='csv')
+MESJ = lire('players', *CLUB, fmt='csv')
 
 # ====================================================================== 2. joueurs et stats de la saison
 PC = 'uid,name,age,height_cm,nation_id,club_uid,club_short_name,natural_positions,accomplished_positions,transfer_value,transfer_value_state,contract_wage,contract_end,on_loan,loan_parent_club_name,contract_clauses,left_foot,right_foot,birth_date,contract_squad_status,contract_start,club_join_date'
@@ -1063,6 +1074,16 @@ try:
     if TT0 is None: raise SystemExit
     TT = TT0; tac = next((x for x in TT if x.get('index') == 0), TT[0] if TT else None)
 except SystemExit: tac = None
+# La tactique lue est gardee en reserve. Le lecteur la rejette sur certaines sauvegardes (controle « tactics_team_blocks » en echec : il rend alors une liste vide) :
+# on reprend dans ce cas la derniere tactique lue pour ce club, si elle a moins d'un an de jeu, et la page dit de quelle sauvegarde elle vient.
+TACDE = ''
+_tp = os.path.join(STOCK, 'tactique-v1.json')
+try:
+    if tac: json.dump({'jour': JOUR, 'tac': tac}, open(_tp, 'w', encoding='utf-8'), ensure_ascii=False)
+    elif os.path.exists(_tp):
+        _t = json.load(open(_tp, encoding='utf-8'))
+        if _t.get('tac') and _t.get('jour', '') <= JOUR and (jour(JOUR) - jour(_t['jour'])).days <= 366: tac = _t['tac']; TACDE = _t['jour']
+except Exception: pass
 if tac:
     # Le jeu decrit deux dispositifs, avec et sans ballon, ranges chacun dans son ordre : la n-ieme place de l'un n'est pas celle de l'autre
     # (un 3-4-1-2 qui defend en 5-2-1-2 donnait un buteur associe a un milieu defensif). Le poste d'une place est celui du dispositif AVEC
@@ -1112,7 +1133,7 @@ if len(SLOTS) != 11:          # pas de tactique lue : on place la formation la p
                        'W': ['attacking_midfielder_left', 'attacking_midfielder_right'], 'ST': ['striker_centre']}
     for g_, n_ in dsn.items():
         for i_ in range(n_): p_ = gen[g_][i_ % len(gen[g_])]; SLOTS.append([p_, p_, g_])
-print('Tactique :', TACTXT or 'non lue')
+print('Tactique :', (TACTXT or 'non lue') + (' (reprise de la sauvegarde du %s : illisible dans celle-ci)' % TACDE if TACDE else ''))
 
 # ====================================================================== 5 ter. le verdict : une synthese ecrite a partir des chiffres ci-dessus
 import html as _h
@@ -1138,7 +1159,7 @@ for g in GN:
     T_ = sorted((q for q in om if q[1] == g), key=lambda q: (-q[6], -q[2]))[:dsn[g]]
     if T_: niv.append((g, _jr(sum(note_ds(q[7], g) or 0 for q in T_) / len(T_))))
 niv.sort(key=lambda x: x[1])
-v2 = ('<h2>Ta tactique et ton effectif</h2><p><b>%s.</b> Rôles lus dans la sauvegarde : %s.</p>' % (E(TACTXT), E(' ; '.join(dsr[g][0] for g in GN if g in dsr and dsr[g][1] or g in dsr and not dsr[g][0].startswith('aucun')))) if TACTXT else '<h2>Ton effectif</h2>') + '<p class="mut">Niveau de tes titulaires à chaque poste, le même que dans Choix du DS : la moyenne de leurs centiles, une stat demandée par un rôle comptant double.</p>'
+v2 = ('<h2>Ta tactique et ton effectif</h2><p><b>%s.</b> Rôles lus dans la sauvegarde : %s.</p>' % (E(TACTXT) + (' (tactique de ta sauvegarde du %s/%s/%s, illisible dans celle-ci)' % (TACDE[8:10], TACDE[5:7], TACDE[:4]) if TACDE else ''), E(' ; '.join(dsr[g][0] for g in GN if g in dsr and dsr[g][1] or g in dsr and not dsr[g][0].startswith('aucun')))) if TACTXT else '<h2>Ton effectif</h2>') + '<p class="mut">Niveau de tes titulaires à chaque poste, le même que dans Choix du DS : la moyenne de leurs centiles, une stat demandée par un rôle comptant double.</p>'
 v2 += ''.join('<div class="tr"><span class="nm">%s</span><span class="br"><i style="width:%d%%"></i></span><b>%d</b></div>' % (GN[g], x, x) for g, x in reversed(niv))
 enf = sorted((u for u in mes if TOT[u]['minutes'] >= POOLMIN and TOT[u]['notes']), key=lambda u: -note(u))[:3]
 v2 += '<h3>Tes hommes forts</h3><ul class="v-ok">%s</ul>' % li('<b>%s</b> : %s de note moyenne en %d minutes' % (E(P[u]['name']), fr(note(u), 2), TOT[u]['minutes']) for u in enf)
@@ -1257,7 +1278,7 @@ for u in {UID} | {str(t[2]) for a_ in advx.values() for t in a_['t']} | {str(m['
 an = int(JOUR[:4]); y1 = an if JOUR[5:7] <= '06' else an + 1
 if not any(p[7] == str(y1) for p in pool): y1 = an
 D = {'cfg': {'club': NOM, 'uid': UID, 'jour': JOUR, 'comps': [[g, LIB[g][1], LIB[g][0]] for g in GR], 'y1': str(y1), 'y2': str(y1 + 1), 'pmin': POOLMIN, 'pmax': max(POOLMIN + 300, round(MX * 1.2 / 100) * 100),
-             'rmin': REFMIN, 'nviv': len(VIVIER), 'tac': TACTXT, 'per': PER, 'cor': COR, 'efx': EFX, 'maforce': round(MAFORCE), 'rminc': RMIN_C, 'rminp': RMIN_P if DEUX else None, 'ans': ANSI, 'pdef': 'c' if DEUX and NCHP >= BASCULE else '2', 'nchp': NCHP, 'bascule': BASCULE, 'nmouv': NBMOUV, 'sanspm': 1 if 'player-match-stats' in ILLISIBLES else 0, 'nav': 1 if sys.platform == 'emscripten' else 0, 'saison': (lambda d0: str(d0.year) if d0.month <= 4 else '%d-%02d' % (d0.year, (d0.year + 1) % 100))(jour(DEBUT) + dt.timedelta(days=30)), 'rk': RK, 'ligs': LIGINFO, 'lig': LI.get(LIGUE, -1), 'eur': EUR, 'form': dsn, 'slots': SLOTS, 'posj': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSJ.items() if u in G and P[u]['club_uid'] == UID},
+             'rmin': REFMIN, 'nviv': len(VIVIER), 'tac': TACTXT, 'per': PER, 'cor': COR, 'efx': EFX, 'maforce': round(MAFORCE), 'rminc': RMIN_C, 'rminp': RMIN_P if DEUX else None, 'ans': ANSI, 'pdef': 'c' if DEUX and NCHP >= BASCULE else '2', 'nchp': NCHP, 'bascule': BASCULE, 'nmouv': NBMOUV, 'sanspm': 1 if 'player-match-stats' in ILLISIBLES else 0, 'tacde': TACDE, 'nav': 1 if sys.platform == 'emscripten' else 0, 'saison': (lambda d0: str(d0.year) if d0.month <= 4 else '%d-%02d' % (d0.year, (d0.year + 1) % 100))(jour(DEBUT) + dt.timedelta(days=30)), 'rk': RK, 'ligs': LIGINFO, 'lig': LI.get(LIGUE, -1), 'eur': EUR, 'form': dsn, 'slots': SLOTS, 'posj': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSJ.items() if u in G and P[u]['club_uid'] == UID},
              'posr': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSR.items() if u in G and P[u]['club_uid'] == UID}, 'nrec': len(_dj)}, 'colE': colE, 'dsr': dsr,
      'all': [], 'pl': [], 'g': None, 'col': col, 'colx': colx, 'cor': ccor, 'teams': cteams, 'verdict': verdict, 'prog': None, 'nref': 0, 'k': [],
      'gk': {g: [GN[g], len(REFP[g]), [[m[0], m[2], m[3]] for m in M[g]]] for g in GN}, 'om': om, 'pool': pool, 'sq': sq, 'sqk': sqk, 'xy': xy, 'dsn': dsn, 'forme': forme, 'fm': fm,

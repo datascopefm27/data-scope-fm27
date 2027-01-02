@@ -34,6 +34,7 @@ h1 em{font-style:normal;color:var(--vert)}
 .zone svg{width:32px;height:32px;stroke:var(--vert);fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;animation:flotte 2.6s ease-in-out infinite}
 .zone strong{font-family:var(--tit);font-weight:600;font-size:20px}
 .zone span{color:var(--mut);font-size:14px}.zone span a{color:var(--vert)}
+.choix{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}.choix span{flex:1 1 100%;font-size:14px}
 button,.bouton{font:inherit;font-weight:700;color:#04140b;background:var(--vert);border:0;border-radius:10px;padding:10px 20px;cursor:pointer}
 button:hover,.bouton:hover{filter:brightness(1.08)}
 button.second{background:transparent;color:var(--ink);border:1px solid var(--line);font-weight:600}
@@ -115,6 +116,7 @@ code{background:#0d111a;border:1px solid var(--line);border-radius:6px;padding:1
       <p class="sous" id="note">La lecture prend 5 à 10 minutes : la sauvegarde est lue en entier dans ton navigateur. Laisse cet onglet ouvert, au premier plan.</p>
       <pre id="journal"></pre>
       <p id="erreur" hidden></p>
+      <div id="choix" class="choix" hidden></div>
       <div class="fin" id="fin" hidden>
         <button id="ouvrir">Ouvrir mon tableau</button>
         <button class="second" id="garder">Enregistrer la page</button>
@@ -216,7 +218,7 @@ onmessage = async ({data}) => {
     dis('Lecture de la sauvegarde…', 12);
     await py.runPythonAsync([
       "import sys, runpy",
-      "sys.argv = ['construire.py', '--save', '/save/partie.fm', '--travail', '/travail', '--sortie', '/app/tableau.html', '--sans-logos', '--sans-anciennes']",
+      "sys.argv = ['construire.py', '--save', '/save/partie.fm', '--travail', '/travail', '--sortie', '/app/tableau.html', '--sans-logos', '--sans-anciennes']" + (/^\\d+$/.test(data.club || '') ? " + ['--club', '" + data.club + "']" : /^\\d+$/.test(data.prefere || '') ? " + ['--club-prefere', '" + data.prefere + "']" : ""),
       "try:",
       "    runpy.run_path('/app/construire.py', run_name='__main__')",
       "except SystemExit as e:",
@@ -224,7 +226,12 @@ onmessage = async ({data}) => {
     memoire();
     try { await new Promise(ok => py.FS.syncfs(false, ok)) } catch (e) {}
     postMessage({html: py.FS.readFile('/app/tableau.html', {encoding: 'utf8'})});
-  } catch (e) { memoire(); postMessage({erreur: String((e && e.message) || e)}) }
+  } catch (e) {
+    // partie à plusieurs entraîneurs : le constructeur s'arrête en donnant la liste des clubs, la page pose la question et relance
+    const m = String((e && e.message) || e), c = /CHOIX_CLUB (\\[.*\\])/.exec(m);
+    if (c) { try { postMessage({choix: JSON.parse(c[1])}); return } catch (x) {} }
+    memoire(); postMessage({erreur: m});
+  }
 };`;
 const $ = i => document.getElementById(i);
 // Compteur de visites anonyme (GoatCounter), appelé sans charger leur script : pas de cookie, et rien de la sauvegarde. Il reçoit le nom de la page
@@ -248,7 +255,8 @@ const genre = e => /NotAFmSaveError/.test(e) ? 'pas-une-save' : /MemoryError|out
 const BD = { ouvrir: () => new Promise((ok, ko) => { const q = indexedDB.open('tableau-fm', 1); q.onupgradeneeded = () => q.result.createObjectStore('k'); q.onsuccess = () => ok(q.result); q.onerror = () => ko(q.error) }),
   lire: async k => { try { const d = await BD.ouvrir(); return await new Promise(ok => { const q = d.transaction('k').objectStore('k').get(k); q.onsuccess = () => ok(q.result); q.onerror = () => ok(null) }) } catch (e) { return null } },
   ecrire: async (k, v) => { try { const d = await BD.ouvrir(); await new Promise(ok => { const t = d.transaction('k', 'readwrite'); t.objectStore('k').put(v, k); t.oncomplete = ok; t.onerror = ok; t.onabort = ok }) } catch (e) {} } };
-let ouvrier = null, page = null, debut = 0, lectures = 0, nomFichier = '', modifFichier = 0;
+let ouvrier = null, page = null, debut = 0, lectures = 0, nomFichier = '', modifFichier = 0, dernier = null;
+const ech = s => String(s).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
 const avance = (etape, pct) => { if (etape) $('etape').textContent = etape; if (pct != null) { $('barre').firstElementChild.style.width = pct + '%'; $('barre').setAttribute('aria-valuenow', Math.round(pct)) } };
 // La page du tableau reçoit deux boutons, en haut du menu : relire la sauvegarde, ou en déposer une autre.
 const OUTILS = `<style>.site-b{display:flex;gap:4px;padding:0 8px 2px}.site-b button{flex:1 1 0;min-width:0;font:inherit;font-size:10.5px;color:#f1f5f9;background:#171b22;border:1px solid #2f3641;border-radius:7px;padding:3px 2px;cursor:pointer;white-space:nowrap;overflow:hidden;text-align:center}.site-b button:hover{border-color:#00d05f}#nav button{min-height:23px!important}.site-maj{position:fixed;left:12px;bottom:12px;z-index:90;display:flex;gap:10px;align-items:center;background:#171b22;border:1px solid #00d05f;border-radius:10px;padding:8px 10px;font-size:12.5px;color:#f1f5f9;box-shadow:0 10px 30px #000a}.site-maj button{font:inherit;font-weight:700;color:#04140b;background:#00d05f;border:0;border-radius:7px;padding:5px 10px;cursor:pointer}.site-maj i{cursor:pointer;font-style:normal;color:#9aa4b6;padding:0 2px}</style>
@@ -258,16 +266,19 @@ const p=await lis('poignee'),g=await lis('page');if(!p||!g||!p.queryPermission)r
 const voir=async()=>{try{if(await p.queryPermission({mode:'read'})!=='granted')return;const f=await p.getFile();if(f.lastModified>ref+1000&&f.lastModified===vu){clearInterval(t);const m=document.createElement('div');m.className='site-maj';m.innerHTML='Ta sauvegarde a changé dans le jeu. <button>Mettre à jour</button><i title="Plus tard">✕</i>';m.querySelector('button').onclick=()=>location.href=location.pathname+'?maj';m.querySelector('i').onclick=()=>m.remove();document.body.append(m)}vu=f.lastModified}catch(e){}};
 const t=setInterval(voir,20000);voir()}catch(e){}})()})()<\/script>`;
 const afficher = html => { try { history.replaceState(null, '', location.pathname) } catch (e) {} document.open(); document.write(html.replace('</body></html>', OUTILS + '</body></html>')); document.close() };
-function lancer(fichier, poignee) {
+// club : celui que l'utilisateur vient de choisir (partie à plusieurs entraîneurs) ; prefere : celui choisi la dernière fois pour ce fichier, repris lors d'une relecture
+function lancer(fichier, poignee, club, prefere) {
   if (!fichier) return;
   if (!/\.fm$/i.test(fichier.name || '')) { alert('Ce fichier ne finit pas par .fm : ce n\'est pas une sauvegarde Football Manager.'); return }
-  nomFichier = fichier.name; modifFichier = fichier.lastModified || 0; if (poignee) BD.ecrire('poignee', poignee); compter('lecture-lancee', 1);
+  nomFichier = fichier.name; modifFichier = fichier.lastModified || 0; dernier = fichier; if (poignee) BD.ecrire('poignee', poignee); if (!club) compter('lecture-lancee', 1); $('choix').hidden = true;
   $('accueil').hidden = true; $('suivi').hidden = false; $('fin').hidden = true; $('erreur').hidden = true; $('note').hidden = false; $('journal').textContent = ''; page = null; debut = Date.now(); lectures = 0;
   avance('Préparation…', 1);
   if (!ouvrier) {
     ouvrier = new Worker(URL.createObjectURL(new Blob([MOTEUR], {type: 'text/javascript'})), {type: 'module'});
     ouvrier.onmessage = ({data}) => {
       if (data.etape) avance(data.etape, data.pct);
+      if (data.choix) { avance('Plusieurs entraîneurs dans cette partie', null); $('note').hidden = true; const c = $('choix');
+        c.innerHTML = '<span>Cette partie a plusieurs entraîneurs. Quel club veux-tu analyser ?</span>' + data.choix.map(x => `<button class="second" data-club="${ech(x[0])}">${ech(x[1])}${x[2] ? ' · ' + ech(x[2]) : ''}</button>`).join(''); c.hidden = false }
       if (data.ligne) { const j = $('journal'); j.textContent += data.ligne + '\n'; j.scrollTop = j.scrollHeight;
         if (/lecture :/.test(data.ligne)) { lectures++; avance('Lecture de la sauvegarde : ' + data.ligne.replace(/.*lecture :\s*/, '').split(' ')[0] + '…', Math.min(92, 12 + lectures * 2.6)) }
         else if (/^Vivier/.test(data.ligne)) avance('Calcul des centiles et des notes…', 80); else if (/^Collectif/.test(data.ligne)) avance('Construction des pages…', 94) }
@@ -277,7 +288,7 @@ function lancer(fichier, poignee) {
     ouvrier.onerror = e => { compter('lecture-echouee-moteur', 1); $('erreur').hidden = false; $('erreur').textContent = 'Le moteur n\'a pas pu démarrer dans ce navigateur : ' + (e.message || 'erreur inconnue') + '. Essaie Chrome ou Edge sur un ordinateur.'; $('fin').hidden = false; $('ouvrir').hidden = true; $('garder').hidden = true };
   }
   $('ouvrir').hidden = false; $('garder').hidden = false;
-  ouvrier.postMessage({fichier, py: PY, modele: MODELE});
+  ouvrier.postMessage({fichier, py: PY, modele: MODELE, club: club || '', prefere: prefere || ''});
 }
 const zone = $('zone');
 for (const ev of ['dragenter', 'dragover']) zone.addEventListener(ev, e => { e.preventDefault(); zone.classList.add('survol') });
@@ -294,12 +305,14 @@ $('choisir').onclick = async () => { if (!durable()) { $('fichier').click(); ret
   catch (x) { if (x && x.name !== 'AbortError') { $('fichier').click(); return }
     $('zone-txt').innerHTML = 'Le navigateur refuse ce dossier ? Glisse le fichier ici, ou <a href="#" id="classique">ouvre la fenêtre classique</a>.'; $('classique').onclick = e => { e.preventDefault(); $('fichier').click() } } };
 $('fichier').addEventListener('change', e => lancer(e.target.files[0], null));
+const clubDe = nom => { try { return localStorage.getItem('club:' + nom) || '' } catch (x) { return '' } };
+$('choix').onclick = e => { const b = e.target.closest('[data-club]'); if (!b || !dernier) return; try { localStorage.setItem('club:' + nomFichier, b.dataset.club) } catch (x) {} lancer(dernier, null, b.dataset.club) };
 $('ouvrir').onclick = () => { if (page) afficher(page) };
 $('garder').onclick = () => { if (!page) return; const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([page], {type: 'text/html'})); a.download = 'data-scope.html'; a.click() };
 $('autre').onclick = () => { $('suivi').hidden = true; $('accueil').hidden = false; $('fichier').value = '' };
 // relire la même sauvegarde : le navigateur redemande l'autorisation de lire le fichier, puis la lecture repart
 const relire = async () => { const h = await BD.lire('poignee'); if (!h) return false;
-  try { if ((await h.requestPermission({mode: 'read'})) !== 'granted') return false; lancer(await h.getFile(), h); return true } catch (x) { return false } };
+  try { if ((await h.requestPermission({mode: 'read'})) !== 'granted') return false; lancer(await h.getFile(), h, '', clubDe(h.name)); return true } catch (x) { return false } };
 $('relire').onclick = async () => { if (!(await relire())) alert('Le navigateur n\'a pas pu relire le fichier. Redépose ta sauvegarde.') };
 // à l'ouverture : sans demande particulière, on rouvre le dernier tableau (un simple rafraîchissement ne fait rien perdre)
 (async () => { const q = new URLSearchParams(location.search), sauve = await BD.lire('page'), poignee = await BD.lire('poignee');
@@ -309,7 +322,7 @@ $('relire').onclick = async () => { if (!(await relire())) alert('Le navigateur 
   compter('/');
   if (sauve && sauve.html) { page = sauve.html; const d = new Date(sauve.quand); $('reprise').hidden = false; $('rouvrir').onclick = () => afficher(sauve.html);
     $('reprise-txt').textContent = q.has('maj') ? 'Pour mettre à jour : sauvegarde dans le jeu, puis ' + (poignee ? 'relis le fichier.' : 'redépose le fichier ici.') : 'Dernier tableau : ' + (sauve.nom || 'sauvegarde') + ', construit le ' + d.toLocaleDateString('fr-FR') + ' à ' + d.toLocaleTimeString('fr-FR', {hour: '2-digit', minute: '2-digit'}) + '.' }
-  if (q.has('maj') && poignee && poignee.queryPermission) { try { if ((await poignee.queryPermission({mode: 'read'})) === 'granted') { lancer(await poignee.getFile(), poignee); return } } catch (x) {} }
+  if (q.has('maj') && poignee && poignee.queryPermission) { try { if ((await poignee.queryPermission({mode: 'read'})) === 'granted') { lancer(await poignee.getFile(), poignee, '', clubDe(poignee.name)); return } } catch (x) {} }
   if (poignee) { $('reprise').hidden = false; $('relire').hidden = false; $('relire').title = 'Relire ' + (poignee.name || 'ma sauvegarde'); $('relire').textContent = sauve ? 'Relire la save' : $('relire').title; if (sauve) $('rouvrir').textContent = 'Rouvrir le tableau'; else $('rouvrir').hidden = true }
 })();
 </script>
