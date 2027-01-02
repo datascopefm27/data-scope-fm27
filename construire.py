@@ -38,6 +38,7 @@ def trouver_save():
 # (c'est le mode du site : tout se passe dans le navigateur, la sauvegarde n'est ni copiee ni envoyee).
 INTEGRE = '--integre' in sys.argv or sys.platform == 'emscripten'
 SRC = trouver_save(); print('Sauvegarde lue :', os.path.basename(SRC))
+ILLISIBLES = []          # tables que le lecteur n'a pas su lire dans cette sauvegarde : la construction continue sans elles
 TRAVAIL = arg('--travail', os.path.join(ICI, 'travail')); os.makedirs(TRAVAIL, exist_ok=True)
 if INTEGRE:
     import io, warnings
@@ -72,7 +73,7 @@ if INTEGRE:
             r = dict(zip(self.tete, v))
             if self.garde is None or self.garde(r): self.rangs.append(r)
 
-    def lire(table, *scope, colonnes=None, fmt='json', garde=None, leger=False):
+    def lire(table, *scope, colonnes=None, fmt='json', garde=None, leger=False, facultatif=False):
         print('  lecture :', table, ' '.join(scope))
         try:
             a_ = _ANALYSE.parse_args(['export', SRC, table, *scope, '--format', fmt] + (['--columns', colonnes] if colonnes else []))
@@ -81,7 +82,9 @@ if INTEGRE:
             _fc._write_records(t_.rows(_SAVE, _fc._resolve_scope(_SAVE, a_)), t_.record_type, a_.format, cols, b_)
         except SystemExit: raise
         except MemoryError: sys.exit("Memoire insuffisante pour lire cette sauvegarde dans le navigateur (table %s). Ferme les autres onglets et reessaie sur un ordinateur." % table)
-        except Exception as e: sys.exit('Lecture impossible : %s (%s)' % (table, e))
+        except Exception as e:
+            if facultatif: ILLISIBLES.append(table); print('  table illisible dans cette sauvegarde, la lecture continue sans elle : %s (%s)' % (table, str(e)[:160])); return []
+            sys.exit('Lecture impossible : %s (%s)' % (table, e))
         if fmt == 'csv': return b_.rangs
         b_.seek(0); r_ = json.load(b_)
         return [x for x in r_ if garde(x)] if garde else r_
@@ -140,13 +143,14 @@ else:
     def oublie(*cles): pass
     def a_la_source(table, utile, an=None, anciens=None): pass
 
-    def lire(table, *scope, colonnes=None, fmt='json', garde=None, leger=False):
+    def lire(table, *scope, colonnes=None, fmt='json', garde=None, leger=False, facultatif=False):
         import zlib
         sortie = os.path.join(TRAVAIL, 'c-' + table + '-'.join(scope).replace('--', '-') + ('-%x' % zlib.crc32(colonnes.encode()) if colonnes else '') + '.' + fmt)
         if not (os.path.exists(sortie) and os.path.getmtime(sortie) >= os.path.getmtime(COPIE)):
             print('  lecture :', table, ' '.join(scope))
             r = subprocess.run([FM, 'export', COPIE, table, *scope, '--format', fmt, '-o', sortie] + (['--columns', colonnes] if colonnes else []),
                                capture_output=True, text=True, encoding='utf-8', errors='replace')
+            if r.returncode and facultatif: ILLISIBLES.append(table); print('  table illisible dans cette sauvegarde, la lecture continue sans elle : %s (%s)' % (table, r.stderr.strip()[-160:])); return []
             if r.returncode: sys.exit('Lecture impossible : ' + table + '\n' + r.stderr[-500:])
         r_ = json.load(open(sortie, encoding='utf-8-sig')) if fmt == 'json' else csv.DictReader(open(sortie, encoding='utf-8-sig'))
         return [x for x in r_ if garde is None or garde(x)]
@@ -227,7 +231,7 @@ DBID = {c['id']: c['database_id'] for c in lire('competitions', '--all')}
 NATDB = {r['nation_id']: r['database_id'] for r in lire('nations', '--all', fmt='csv')}
 officielle = lambda cid: cid == LIGUE or cid in COUPES
 
-fx0 = lire('fixtures', '--managed-club'); tm0 = lire('team-match-stats', '--managed-club'); pm0 = lire('player-match-stats', '--managed-club')
+fx0 = lire('fixtures', '--managed-club'); tm0 = lire('team-match-stats', '--managed-club'); pm0 = lire('player-match-stats', '--managed-club', facultatif=True)
 miens = lambda r: EQUIPE in (r['home_team_id'], r['away_team_id'])
 joues = sorted((r for r in fx0 if miens(r) and r['played'] and r['date'] <= JOUR and officielle(r['competition_id'])), key=lambda r: r['date'])
 chp = [r['date'] for r in joues if r['competition_id'] == LIGUE] or [r['date'] for r in joues] or [JOUR]
@@ -1253,7 +1257,7 @@ for u in {UID} | {str(t[2]) for a_ in advx.values() for t in a_['t']} | {str(m['
 an = int(JOUR[:4]); y1 = an if JOUR[5:7] <= '06' else an + 1
 if not any(p[7] == str(y1) for p in pool): y1 = an
 D = {'cfg': {'club': NOM, 'uid': UID, 'jour': JOUR, 'comps': [[g, LIB[g][1], LIB[g][0]] for g in GR], 'y1': str(y1), 'y2': str(y1 + 1), 'pmin': POOLMIN, 'pmax': max(POOLMIN + 300, round(MX * 1.2 / 100) * 100),
-             'rmin': REFMIN, 'nviv': len(VIVIER), 'tac': TACTXT, 'per': PER, 'cor': COR, 'efx': EFX, 'maforce': round(MAFORCE), 'rminc': RMIN_C, 'rminp': RMIN_P if DEUX else None, 'ans': ANSI, 'pdef': 'c' if DEUX and NCHP >= BASCULE else '2', 'nchp': NCHP, 'bascule': BASCULE, 'nmouv': NBMOUV, 'nav': 1 if sys.platform == 'emscripten' else 0, 'saison': (lambda d0: str(d0.year) if d0.month <= 4 else '%d-%02d' % (d0.year, (d0.year + 1) % 100))(jour(DEBUT) + dt.timedelta(days=30)), 'rk': RK, 'ligs': LIGINFO, 'lig': LI.get(LIGUE, -1), 'eur': EUR, 'form': dsn, 'slots': SLOTS, 'posj': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSJ.items() if u in G and P[u]['club_uid'] == UID},
+             'rmin': REFMIN, 'nviv': len(VIVIER), 'tac': TACTXT, 'per': PER, 'cor': COR, 'efx': EFX, 'maforce': round(MAFORCE), 'rminc': RMIN_C, 'rminp': RMIN_P if DEUX else None, 'ans': ANSI, 'pdef': 'c' if DEUX and NCHP >= BASCULE else '2', 'nchp': NCHP, 'bascule': BASCULE, 'nmouv': NBMOUV, 'sanspm': 1 if 'player-match-stats' in ILLISIBLES else 0, 'nav': 1 if sys.platform == 'emscripten' else 0, 'saison': (lambda d0: str(d0.year) if d0.month <= 4 else '%d-%02d' % (d0.year, (d0.year + 1) % 100))(jour(DEBUT) + dt.timedelta(days=30)), 'rk': RK, 'ligs': LIGINFO, 'lig': LI.get(LIGUE, -1), 'eur': EUR, 'form': dsn, 'slots': SLOTS, 'posj': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSJ.items() if u in G and P[u]['club_uid'] == UID},
              'posr': {u: sorted(c.items(), key=lambda x: -x[1]) for u, c in POSR.items() if u in G and P[u]['club_uid'] == UID}, 'nrec': len(_dj)}, 'colE': colE, 'dsr': dsr,
      'all': [], 'pl': [], 'g': None, 'col': col, 'colx': colx, 'cor': ccor, 'teams': cteams, 'verdict': verdict, 'prog': None, 'nref': 0, 'k': [],
      'gk': {g: [GN[g], len(REFP[g]), [[m[0], m[2], m[3]] for m in M[g]]] for g in GN}, 'om': om, 'pool': pool, 'sq': sq, 'sqk': sqk, 'xy': xy, 'dsn': dsn, 'forme': forme, 'fm': fm,
